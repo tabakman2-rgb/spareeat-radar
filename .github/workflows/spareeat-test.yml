@@ -1,0 +1,40 @@
+name: SpareEat WAF Test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test-waf:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Runner IP & Location
+        run: |
+          curl -s https://1.1.1.1/cdn-cgi/trace | grep -E '^(ip|loc|colo)=' || true
+
+      - name: Test 1 - Standard curl with App User-Agent
+        run: |
+          curl -sS -w "\nHTTP_STATUS:%{http_code}\n" \
+            -X POST "https://api.spareeat.com/api/Search/Box" \
+            -H "Content-Type: application/json" \
+            -H "User-Agent: SpareEat/17.5 (com-spareeat.SpareEat; build:1; iOS 26.6.2) Alamofire/5.10.2" \
+            -d '{"Id":1730,"Latitude":32,"Longitude":35}' | head -c 500
+          echo ""
+
+      - name: Test 2 - TLS Impersonation (safari_ios)
+        run: |
+          pip install -q curl_cffi
+          python3 -c '
+          from curl_cffi import requests
+          r = requests.post(
+              "https://api.spareeat.com/api/Search/Box",
+              headers={
+                  "Content-Type": "application/json",
+                  "User-Agent": "SpareEat/17.5 (com-spareeat.SpareEat; build:1; iOS 26.6.2) Alamofire/5.10.2",
+              },
+              json={"Id": 1730, "Latitude": 32, "Longitude": 35},
+              impersonate="safari_ios",
+              timeout=15,
+          )
+          print("HTTP_STATUS:", r.status_code)
+          print(r.text[:400])
+          '
