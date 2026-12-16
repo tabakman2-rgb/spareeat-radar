@@ -1,40 +1,81 @@
-name: SpareEat WAF Test
+name: SpareEat Full Feasibility Probe
 
 on:
   workflow_dispatch:
 
 jobs:
-  test-waf:
+  probe:
     runs-on: ubuntu-latest
     steps:
-      - name: Check Runner IP & Location
-        run: |
-          curl -s https://1.1.1.1/cdn-cgi/trace | grep -E '^(ip|loc|colo)=' || true
-
-      - name: Test 1 - Standard curl with App User-Agent
+      - name: Probe 1 - Second Store Box (6516 Burekas Amikam)
         run: |
           curl -sS -w "\nHTTP_STATUS:%{http_code}\n" \
             -X POST "https://api.spareeat.com/api/Search/Box" \
             -H "Content-Type: application/json" \
             -H "User-Agent: SpareEat/17.5 (com-spareeat.SpareEat; build:1; iOS 26.6.2) Alamofire/5.10.2" \
-            -d '{"Id":1730,"Latitude":32,"Longitude":35}' | head -c 500
+            -d '{"Id":6516,"Latitude":32.87,"Longitude":35.09}' | head -c 500
           echo ""
 
-      - name: Test 2 - TLS Impersonation (safari_ios)
+      - name: Probe 2 - GetSearchResults Catalog (Authenticated via Secret)
+        env:
+          SE_TOKEN: ${{ secrets.SPAREEAT_TOKEN }}
         run: |
-          pip install -q curl_cffi
-          python3 -c '
-          from curl_cffi import requests
-          r = requests.post(
-              "https://api.spareeat.com/api/Search/Box",
+          python3 - << 'EOF'
+          import json, os, urllib.request, urllib.error
+
+          token = os.environ.get("SE_TOKEN", "").strip()
+          if not token:
+              print("ERROR: SPAREEAT_TOKEN secret is empty!")
+              raise SystemExit(1)
+
+          req = urllib.request.Request(
+              "https://api.spareeat.com/api/Search/GetSearchResults",
+              data=json.dumps({
+                  "Token": token,
+                  "Latitude": 32.87,
+                  "Longitude": 35.09
+              }).encode("utf-8"),
               headers={
                   "Content-Type": "application/json",
+                  "Accept": "*/*",
+                  "Accept-Language": "he-IL;q=1.0",
                   "User-Agent": "SpareEat/17.5 (com-spareeat.SpareEat; build:1; iOS 26.6.2) Alamofire/5.10.2",
               },
-              json={"Id": 1730, "Latitude": 32, "Longitude": 35},
-              impersonate="safari_ios",
-              timeout=15,
+              method="POST",
           )
-          print("HTTP_STATUS:", r.status_code)
-          print(r.text[:400])
-          '
+          try:
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  raw = resp.read()
+                  print("HTTP_STATUS:", resp.status, "RAW_BYTES:", len(raw))
+                  data = json.loads(raw.decode("utf-8"))
+                  results = data.get("Results") or []
+                  print("TotalResults:", data.get("TotalResults"), "ArrayLen:", len(results))
+                  ids = {r.get("ProductId") for r in results}
+                  print("Contains 1730:", 1730 in ids, "Contains 6516:", 6516 in ids)
+                  slim = [
+                      {
+                          "id": r.get("ProductId"),
+                          "n": r.get("HebrewRestaurantName") or r.get("RestaurantName") or "",
+                          "t": r.get("Type") or "",
+                          "lat": round(float(r.get("Latitude") or 0), 4),
+                          "lng": round(float(r.get("Longitude") or 0), 4),
+                      }
+                      for r in results
+                      if r.get("ProductId")
+                  ]
+                  slim_bytes = len(json.dumps(slim, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                  print("SlimCatalogBytes (KV size):", slim_bytes)
+                  if results:
+                      s0 = results[0]
+                      print("SampleKeys:", sorted(list(s0.keys()))[:18])
+                      print("SampleTommorowBox:", s0.get("TommorowBox"), "PickupDate:", s0.get("PickupDate"))
+          except urllib.error.HTTPError as e:
+              print("HTTP_ERROR:", e.code, e.read()[:220])
+              raise SystemExit(1)
+          EOF
+
+      - name: Probe 3 - Image/Logo Access Without App UA (Safari PWA check)
+        run: |
+          curl -sS -L -o /dev/null -w "HTTPS_BROWSER_UA -> HTTP:%{http_code} TYPE:%{content_type} SIZE:%{size_download}\n" \
+            -H "User-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15" \
+            "https://api.spareeat.com/dyncontent/Restaurant/2025/3/31/qssi0HNw3Qg1.jpg"
