@@ -1,0 +1,168 @@
+name: SpareEat Stateless Poller
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Run mode: poll | catalog | both'
+        required: false
+        default: 'poll'
+        type: choice
+        options:
+          - poll
+          - catalog
+          - both
+
+concurrency:
+  group: spareeat-poller-${{ github.event.inputs.mode || 'poll' }}
+  cancel-in-progress: false
+
+jobs:
+  run-poller:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Execute Poller / Catalog Sync
+        env:
+          RADAR_URL: ${{ secrets.RADAR_WORKER_URL }}
+          POLLER_SECRET: ${{ secrets.POLLER_SECRET }}
+          SPAREEAT_TOKEN: ${{ secrets.SPAREEAT_TOKEN }}
+          RUN_MODE: ${{ github.event.inputs.mode || 'poll' }}
+          GH_RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - << 'EOF'
+          import concurrent.futures, json, os, sys, urllib.error, urllib.request
+
+          RADAR_URL = os.environ.get("RADAR_URL", "").strip().rstrip("/")
+          POLLER_SECRET = os.environ.get("POLLER_SECRET", "").strip()
+          SPAREEAT_TOKEN = os.environ.get("SPAREEAT_TOKEN", "").strip()
+          RUN_MODE = (os.environ.get("RUN_MODE") or "poll").strip().lower()
+          RUN_ID = os.environ.get("GH_RUN_ID", "")
+          DEFAULT_UA = "SpareEat/17.5 (com-spareeat.SpareEat; build:1; iOS 26.6.2) Alamofire/5.10.2"
+          LOGO_PREFIX = "https://api.spareeat.com/dyncontent/Restaurant/"
+
+          if not RADAR_URL or not POLLER_SECRET:
+              print("ERROR: Missing RADAR_URL or POLLER_SECRET")
+              sys.exit(1)
+
+          def http_json(url, method="GET", headers=None, payload=None, timeout=15):
+              data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+              req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as resp:
+                      raw = resp.read()
+                      parsed = json.loads(raw.decode("utf-8")) if raw else {}
+                      return resp.status, parsed if isinstance(parsed, dict) else {"data": parsed}
+              except urllib.error.HTTPError as e:
+                  return e.code, {"error": f"HTTP_{e.code}"}
+              except Exception as e:
+                  return 0, {"error": type(e).__name__}
+
+          radar_headers = {
+              "Authorization": f"Bearer {POLLER_SECRET}",
+              "Content-Type": "application/json",
+              "User-Agent": "spareeat-poller/1.0",
+          }
+
+          # 1. Fetch targets + dynamic UA from Worker
+          status, cfg = http_json(f"{RADAR_URL}/poller/targets", "GET", radar_headers, timeout=12)
+          if status != 200 or not cfg.get("ok"):
+              print(f"ERROR: targets fetch failed status={status}")
+              sys.exit(1)
+
+          ua = cfg.get("userAgent") or DEFAULT_UA
+          coords = cfg.get("coords") or {"lat": 32.8748, "lng": 35.0939}
+          store_ids = [int(x) for x in (cfg.get("storeIds") or []) if int(x) > 0]
+
+          se_headers = {
+              "Content-Type": "application/json",
+              "Accept": "*/*",
+              "Accept-Language": "he-IL;q=1.0",
+              "User-Agent": ua,
+          }
+
+          # 2. Poll active watches
+          if RUN_MODE in ("poll", "both"):
+              if not store_ids:
+                  print("mode=poll targets=0 skipped=true")
+              else:
+                  def poll_one(sid):
+                      code, data = http_json(
+                          "https://api.spareeat.com/api/Search/Box",
+                          "POST",
+                          se_headers,
+                          {"Id": sid, "Latitude": coords["lat"], "Longitude": coords["lng"]},
+                          timeout=12,
+                      )
+                      if code == 200 and isinstance(data, dict) and data.get("Id"):
+                          return {"storeId": sid, "ok": True, "httpStatus": 200, "box": data}
+                      return {"storeId": sid, "ok": False, "httpStatus": code, "error": data.get("error", f"HTTP_{code}")}
+
+                  results = []
+                  with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(store_ids))) as pool:
+                      for res in pool.map(poll_one, store_ids):
+                          results.append(res)
+
+                  ing_status, ing_resp = http_json(
+                      f"{RADAR_URL}/poller/ingest",
+                      "POST",
+                      radar_headers,
+                      {"runId": RUN_ID, "results": results},
+                      timeout=15,
+                  )
+                  ok_n = sum(1 for r in results if r["ok"])
+                  err_n = len(results) - ok_n
+                  trig_n = ing_resp.get("triggeredCount", 0) if isinstance(ing_resp, dict) else 0
+                  print(f"mode=poll targets={len(store_ids)} ok={ok_n} err={err_n} ingest={ing_status} triggered={trig_n}")
+                  if ing_status != 200:
+                      sys.exit(1)
+
+          # 3. Sync 886-store catalog on demand / weekly
+          if RUN_MODE in ("catalog", "both"):
+              if not SPAREEAT_TOKEN:
+                  print("ERROR: Missing SPAREEAT_TOKEN for catalog sync")
+                  sys.exit(1)
+              c_status, c_data = http_json(
+                  "https://api.spareeat.com/api/Search/GetSearchResults",
+                  "POST",
+                  se_headers,
+                  {"Token": SPAREEAT_TOKEN, "Latitude": coords["lat"], "Longitude": coords["lng"]},
+                  timeout=25,
+              )
+              if c_status != 200 or not isinstance(c_data, dict):
+                  print(f"ERROR: catalog fetch failed status={c_status}")
+                  sys.exit(1)
+
+              raw_list = c_data.get("Results") or []
+              slim = []
+              seen = set()
+              for r in raw_list:
+                  pid = r.get("ProductId")
+                  if not pid or pid in seen:
+                      continue
+                  seen.add(pid)
+                  logo_raw = str(r.get("Logo") or "").replace("http://", "https://")
+                  logo_rel = logo_raw[len(LOGO_PREFIX):] if logo_raw.startswith(LOGO_PREFIX) else logo_raw
+                  slim.append({
+                      "id": int(pid),
+                      "n": str(r.get("HebrewRestaurantName") or r.get("RestaurantName") or "").strip(),
+                      "en": str(r.get("RestaurantName") or "").strip(),
+                      "t": str(r.get("Type") or "").strip(),
+                      "lat": round(float(r.get("Latitude") or 0), 4),
+                      "lng": round(float(r.get("Longitude") or 0), 4),
+                      "p": round(float(r.get("Price") or 0), 1),
+                      "d": round(float(r.get("Distance") or 0), 1),
+                      "lg": logo_rel,
+                  })
+
+              up_status, up_resp = http_json(
+                  f"{RADAR_URL}/poller/catalog",
+                  "POST",
+                  radar_headers,
+                  {"count": len(slim), "items": slim},
+                  timeout=20,
+              )
+              print(f"mode=catalog fetched={len(slim)} upload={up_status}")
+              if up_status != 200:
+                  sys.exit(1)
+          EOF
