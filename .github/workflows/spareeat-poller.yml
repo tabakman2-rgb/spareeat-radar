@@ -1,168 +1,1133 @@
-name: SpareEat Stateless Poller
+const VERSION = '1.1.0';
+const STATE_KEY = 'state_v1';
+const CATALOG_KEY = 'catalog_v1';
+const JOURNAL_KEY = 'journal_v1';
+const PHOTO_PREFIX = 'photo_';
+const DEFAULT_UA = 'SpareEat/17.5 (com-spareeat.SpareEat; build:1; iOS 26.6.2) Alamofire/5.10.2';
+const DEFAULT_COORDS = { lat: 32.8748, lng: 35.0939 };
+const LOGO_PREFIX = 'https://api.spareeat.com/dyncontent/Restaurant/';
 
-on:
-  workflow_dispatch:
-    inputs:
-      mode:
-        description: 'Run mode: poll | catalog | both'
-        required: false
-        default: 'poll'
-        type: choice
-        options:
-          - poll
-          - catalog
-          - both
+const ALLOWED_ORIGINS = [
+  'https://tabakman2-rgb.github.io',
+  'http://localhost:8080',
+  'http://127.0.0.1:8080',
+  'http://localhost:5173',
+  'http://localhost:3000'
+];
 
-concurrency:
-  group: spareeat-poller-${{ github.event.inputs.mode || 'poll' }}
-  cancel-in-progress: false
+const PICKUP_MIN_REMAINING_MS = 10 * 60 * 1000;
+const SMART_WAKE_LEAD_MS = 15 * 60 * 1000;
+const SMART_WAKE_MIN_GAP_MS = 3 * 60 * 1000;
+const HEARTBEAT_WRITE_INTERVAL_MS = 15 * 60 * 1000;
+const IMMEDIATE_DISPATCH_DEBOUNCE_MS = 12 * 1000;
+const WAF_ALERT_COOLDOWN_MS = 6 * 3600 * 1000;
+const PAT_ALERT_COOLDOWN_MS = 24 * 3600 * 1000;
+const CATALOG_STALE_MS = 7 * 24 * 3600 * 1000;
+const CATALOG_DISPATCH_COOLDOWN_MS = 6 * 3600 * 1000;
+const MAX_HISTORY_KEEP = 40;
+const MAX_ACTIVE_WATCHES = 10;
+const MAX_PHOTO_BYTES = 150 * 1024;
+const SAFE_KEY_RE = /^[a-zA-Z0-9_-]{2,48}$/;
 
-jobs:
-  run-poller:
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    steps:
-      - name: Execute Poller / Catalog Sync
-        env:
-          RADAR_URL: ${{ secrets.RADAR_WORKER_URL }}
-          POLLER_SECRET: ${{ secrets.POLLER_SECRET }}
-          SPAREEAT_TOKEN: ${{ secrets.SPAREEAT_TOKEN }}
-          RUN_MODE: ${{ github.event.inputs.mode || 'poll' }}
-          GH_RUN_ID: ${{ github.run_id }}
-        run: |
-          python3 - << 'EOF'
-          import concurrent.futures, json, os, sys, urllib.error, urllib.request
+function corsHeaders(req, env = null) {
+  const origin = req.headers.get('Origin') || '';
+  let reqOrigin = '';
+  try { reqOrigin = new URL(req.url).origin; } catch {}
+  const extra = String(env?.EXTRA_ALLOWED_ORIGINS || '')
+    .split(',').map(s => s.trim()).filter(Boolean);
 
-          RADAR_URL = os.environ.get("RADAR_URL", "").strip().rstrip("/")
-          POLLER_SECRET = os.environ.get("POLLER_SECRET", "").strip()
-          SPAREEAT_TOKEN = os.environ.get("SPAREEAT_TOKEN", "").strip()
-          RUN_MODE = (os.environ.get("RUN_MODE") or "poll").strip().lower()
-          RUN_ID = os.environ.get("GH_RUN_ID", "")
-          DEFAULT_UA = "SpareEat/17.5 (com-spareeat.SpareEat; build:1; iOS 26.6.2) Alamofire/5.10.2"
-          LOGO_PREFIX = "https://api.spareeat.com/dyncontent/Restaurant/"
+  let allow = ALLOWED_ORIGINS[0];
+  if (origin && (
+    origin === reqOrigin ||
+    ALLOWED_ORIGINS.includes(origin) ||
+    extra.includes(origin) ||
+    /^https:\/\/[a-z0-9-]+\.tabakman2\.workers\.dev$/i.test(origin)
+  )) {
+    allow = origin;
+  }
+  return {
+    'Access-Control-Allow-Origin': allow,
+    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Pulse-User',
+    'Access-Control-Max-Age': '86400',
+    'Vary': 'Origin'
+  };
+}
 
-          if not RADAR_URL or not POLLER_SECRET:
-              print("ERROR: Missing RADAR_URL or POLLER_SECRET")
-              sys.exit(1)
+function jsonResp(req, body, status = 200, env = null, extraHeaders = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', ...corsHeaders(req, env), ...extraHeaders }
+  });
+}
 
-          def http_json(url, method="GET", headers=None, payload=None, timeout=15):
-              data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-              req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
-              try:
-                  with urllib.request.urlopen(req, timeout=timeout) as resp:
-                      raw = resp.read()
-                      parsed = json.loads(raw.decode("utf-8")) if raw else {}
-                      return resp.status, parsed if isinstance(parsed, dict) else {"data": parsed}
-              except urllib.error.HTTPError as e:
-                  return e.code, {"error": f"HTTP_{e.code}"}
-              except Exception as e:
-                  return 0, {"error": type(e).__name__}
+function timingSafeEqualStr(a = '', b = '') {
+  const sa = String(a || '');
+  const sb = String(b || '');
+  const len = Math.max(sa.length, sb.length);
+  if (len === 0) return false;
+  let diff = sa.length ^ sb.length;
+  for (let i = 0; i < len; i++) {
+    diff |= (sa.charCodeAt(i) || 0) ^ (sb.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
 
-          radar_headers = {
-              "Authorization": f"Bearer {POLLER_SECRET}",
-              "Content-Type": "application/json",
-              "User-Agent": "spareeat-poller/1.0",
+function checkBearer(req, expectedSecret) {
+  const expected = String(expectedSecret || '').trim();
+  if (!expected) return false;
+  const auth = req.headers.get('Authorization') || '';
+  return timingSafeEqualStr(auth, `Bearer ${expected}`);
+}
+
+function addDaysISO(iso = '', deltaDays = 0) {
+  const p = String(iso || '').split('-').map(Number);
+  if (p.length !== 3) return iso;
+  const d = new Date(Date.UTC(p[0], p[1] - 1, p[2] + deltaDays));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+}
+
+function todayIsraelISO(offsetDays = 0, nowMs = Date.now()) {
+  let baseIso = '';
+  try {
+    baseIso = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit'
+    }).format(new Date(nowMs));
+  } catch {
+    baseIso = new Date(nowMs).toISOString().slice(0, 10);
+  }
+  return offsetDays ? addDaysISO(baseIso, offsetDays) : baseIso;
+}
+
+function nowTimeIsrael(nowMs = Date.now()) {
+  try {
+    const t = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Jerusalem', hour: '2-digit', minute: '2-digit', hour12: false
+    }).format(new Date(nowMs));
+    return t.startsWith('24:') ? `00:${t.slice(3)}` : t;
+  } catch {
+    return new Date(nowMs).toISOString().slice(11, 16);
+  }
+}
+
+function israelLocalToUtcMs(dateIso = '', hhmm = '23:55') {
+  const dp = String(dateIso || '').split('-').map(Number);
+  const tp = String(hhmm || '23:55').split(':').map(Number);
+  if (dp.length !== 3 || tp.length < 2 || !dp[0]) return 0;
+  const [y, m, d] = dp;
+  const [hh, mm] = tp;
+  const targetAsUtc = Date.UTC(y, m - 1, d, hh, mm, 0);
+  const getIlPartsAsUtc = (ms) => {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jerusalem',
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hour12: false
+    }).formatToParts(new Date(ms));
+    const map = {};
+    for (const p of parts) map[p.type] = Number(p.value);
+    const hr = map.hour === 24 ? 0 : map.hour;
+    return Date.UTC(map.year, map.month - 1, map.day, hr, map.minute, 0);
+  };
+  try {
+    let guess = targetAsUtc;
+    for (let i = 0; i < 2; i++) {
+      const diff = getIlPartsAsUtc(guess) - targetAsUtc;
+      if (diff === 0) break;
+      guess -= diff;
+    }
+    return guess;
+  } catch {
+    return targetAsUtc - 2 * 3600 * 1000;
+  }
+}
+
+function parseIsraelIsoToUtcMs(isoStr = '') {
+  const m = String(isoStr || '').trim().match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/);
+  if (!m) return 0;
+  return israelLocalToUtcMs(m[1], m[2]);
+}
+
+function isQuietHoursIsrael(nowMs = Date.now()) {
+  const t = nowTimeIsrael(nowMs);
+  return t >= '00:15' && t < '07:00';
+}
+
+function computeExpiryMs(ttlMode = '48h', nowMs = Date.now(), targetDate = '') {
+  if (targetDate && /^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
+    return israelLocalToUtcMs(targetDate, '23:55');
+  }
+  if (ttlMode === 'today') {
+    const ilNow = nowTimeIsrael(nowMs);
+    const targetDay = ilNow >= '23:00' ? todayIsraelISO(1, nowMs) : todayIsraelISO(0, nowMs);
+    return israelLocalToUtcMs(targetDay, '23:55');
+  }
+  if (ttlMode === '7d') return nowMs + 7 * 24 * 3600 * 1000;
+  return nowMs + 48 * 3600 * 1000;
+}
+
+function computeTargetStartMs(targetDate = '') {
+  if (!targetDate || !/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) return 0;
+  return israelLocalToUtcMs(addDaysISO(targetDate, -1), '07:30');
+}
+
+function normalizeLogoRel(raw = '') {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const httpsUrl = s.replace(/^http:\/\//i, 'https://');
+  if (httpsUrl.startsWith(LOGO_PREFIX)) return httpsUrl.slice(LOGO_PREFIX.length);
+  return httpsUrl;
+}
+
+function getWatchStoreKey(w) {
+  if (!w) return '';
+  if (w.storeKey && SAFE_KEY_RE.test(String(w.storeKey))) return String(w.storeKey);
+  if (Number(w.storeId) > 0) return `pid_${Number(w.storeId)}`;
+  return '';
+}
+
+function evaluateBoxAvailability(box, nowMs = Date.now()) {
+  if (!box || typeof box !== 'object') {
+    return { available: false, itemsLeft: 0, pickupKey: '', pickupWindow: '', pickupDate: '', reason: 'empty_box' };
+  }
+  const itemsLeft = Math.max(0, Math.floor(Number(box.ItemsLeft) || 0));
+  const dateRaw = String(box.PickupDate || '').trim();
+  const dateIso = /^\d{4}-\d{2}-\d{2}/.test(dateRaw) ? dateRaw.slice(0, 10) : '';
+  const fromHHMM = /^\d{2}:\d{2}/.test(String(box.PickupTimeFrom || '')) ? String(box.PickupTimeFrom).slice(0, 5) : '';
+  const toHHMM = /^\d{2}:\d{2}/.test(String(box.PickupTimeTo || '')) ? String(box.PickupTimeTo).slice(0, 5) : '';
+  const pickupWindow = (fromHHMM && toHHMM) ? `${fromHHMM}–${toHHMM}` : (fromHHMM || toHHMM || '');
+  const pickupKey = dateIso ? `${dateIso}|${toHHMM || fromHHMM || ''}` : '';
+
+  if (itemsLeft <= 0) {
+    return { available: false, itemsLeft: 0, pickupKey, pickupWindow, pickupDate: dateIso, reason: 'zero_stock' };
+  }
+
+  if (dateIso && toHHMM) {
+    const endDateIso = (fromHHMM && toHHMM < fromHHMM) ? addDaysISO(dateIso, 1) : dateIso;
+    const pickupEndUtcMs = israelLocalToUtcMs(endDateIso, toHHMM);
+    if (pickupEndUtcMs > 0 && (pickupEndUtcMs - nowMs) < PICKUP_MIN_REMAINING_MS) {
+      return { available: false, itemsLeft, pickupKey, pickupWindow, pickupDate: dateIso, reason: 'ghost_stock_expired_window' };
+    }
+  }
+
+  return { available: true, itemsLeft, pickupKey, pickupWindow, pickupDate: dateIso, reason: 'open' };
+}
+
+function makeEmptyState() {
+  return {
+    version: 2,
+    updatedAtMs: 0,
+    items: {},
+    favorites: [],
+    meta: {
+      userAgent: DEFAULT_UA,
+      lastDispatchAtMs: 0,
+      lastIngestAtMs: 0,
+      lastHeartbeatWriteAtMs: 0,
+      lastCatalogSyncAtMs: 0,
+      lastCatalogDispatchAtMs: 0,
+      consecutiveErrors: 0,
+      lastErrorDetail: '',
+      wafAlertSentAtMs: 0,
+      patAlertSentAtMs: 0
+    }
+  };
+}
+
+async function loadState(env) {
+  if (!env?.SPAREEAT_KV) return makeEmptyState();
+  try {
+    const raw = await env.SPAREEAT_KV.get(STATE_KEY, { type: 'json' });
+    if (raw && typeof raw === 'object') {
+      const base = makeEmptyState();
+      return {
+        ...base,
+        ...raw,
+        items: (raw.items && typeof raw.items === 'object') ? raw.items : {},
+        favorites: Array.isArray(raw.favorites) ? raw.favorites : [],
+        meta: { ...base.meta, ...(raw.meta || {}) }
+      };
+    }
+  } catch {}
+  return makeEmptyState();
+}
+
+function pruneHistoryInState(state) {
+  const closed = Object.values(state.items)
+    .filter(w => w && w.status !== 'ARMED')
+    .sort((a, b) => (Number(b.updatedAtMs || b.createdAtMs) || 0) - (Number(a.updatedAtMs || a.createdAtMs) || 0));
+  if (closed.length > MAX_HISTORY_KEEP) {
+    for (const old of closed.slice(MAX_HISTORY_KEEP)) {
+      delete state.items[old.watchId];
+    }
+  }
+}
+
+async function saveState(env, state) {
+  if (!env?.SPAREEAT_KV) throw new Error('kv_not_bound');
+  pruneHistoryInState(state);
+  state.updatedAtMs = Date.now();
+  await env.SPAREEAT_KV.put(STATE_KEY, JSON.stringify(state));
+}
+
+async function loadJournal(env) {
+  if (!env?.SPAREEAT_KV) return { version: 1, updatedAtMs: 0, entries: {} };
+  try {
+    const raw = await env.SPAREEAT_KV.get(JOURNAL_KEY, { type: 'json' });
+    if (raw && typeof raw === 'object') {
+      return {
+        version: 1,
+        updatedAtMs: Number(raw.updatedAtMs) || 0,
+        entries: (raw.entries && typeof raw.entries === 'object') ? raw.entries : {}
+      };
+    }
+  } catch {}
+  return { version: 1, updatedAtMs: 0, entries: {} };
+}
+
+async function saveJournal(env, journal) {
+  if (!env?.SPAREEAT_KV) throw new Error('kv_not_bound');
+  journal.updatedAtMs = Date.now();
+  await env.SPAREEAT_KV.put(JOURNAL_KEY, JSON.stringify(journal));
+}
+
+function expireOverdueWatches(state, nowMs = Date.now()) {
+  let changed = false;
+  for (const w of Object.values(state.items)) {
+    if (w && w.status === 'ARMED' && Number(w.expiresAtMs) > 0 && nowMs >= Number(w.expiresAtMs)) {
+      w.status = 'EXPIRED';
+      w.wakeAtMs = 0;
+      w.updatedAtMs = nowMs;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function getArmedWatches(state, nowMs = Date.now()) {
+  return Object.values(state.items).filter(
+    w => w && w.status === 'ARMED' && (!Number(w.expiresAtMs) || nowMs < Number(w.expiresAtMs))
+  );
+}
+
+function isWatchDue(w, nowMs = Date.now()) {
+  if (!w || w.status !== 'ARMED') return false;
+  if (Number(w.expiresAtMs) > 0 && nowMs >= Number(w.expiresAtMs)) return false;
+  if (Number(w.startAtMs) > 0 && nowMs < Number(w.startAtMs)) return false;
+  if (Number(w.wakeAtMs) > 0 && nowMs < Number(w.wakeAtMs)) return false;
+  return true;
+}
+
+function getDueArmedWatches(state, nowMs = Date.now()) {
+  return Object.values(state.items).filter(w => isWatchDue(w, nowMs));
+}
+
+function upsertFavorite(state, { storeKey, storeId, storeName, logo, price }) {
+  const skey = String(storeKey || '').trim();
+  const sid = Number(storeId) || 0;
+  if (!skey && !sid) return;
+  const filtered = state.favorites.filter(f => {
+    if (skey && f.storeKey === skey) return false;
+    if (sid > 0 && Number(f.storeId) === sid) return false;
+    return true;
+  });
+  filtered.unshift({
+    storeKey: skey || `pid_${sid}`,
+    storeId: sid,
+    storeName: String(storeName || `חנות #${sid || skey}`).slice(0, 80),
+    logo: normalizeLogoRel(logo || ''),
+    price: Number(price) || 0,
+    lastUsedAtMs: Date.now()
+  });
+  state.favorites = filtered.slice(0, 20);
+}
+
+function resolveUser(req, bodyWho) {
+  if (['ronen', 'adi', 'both'].includes(bodyWho)) return bodyWho;
+  const hdr = String(req.headers.get('X-Pulse-User') || '').trim().toLowerCase();
+  if (hdr === 'ronen' || hdr === 'adi') return hdr;
+  return 'ronen';
+}
+
+async function sendPulsePush(env, { title, body, tag, url, onlyUser = null, urgency = 'high', data = {} }) {
+  if (!env?.PULSE_EDGE || typeof env.PULSE_EDGE.fetch !== 'function') {
+    return { ok: false, error: 'pulse_edge_service_not_bound' };
+  }
+  const token = String(env.PULSE_EDGE_TOKEN || '').trim();
+  if (!token) return { ok: false, error: 'pulse_edge_token_missing' };
+  try {
+    const res = await env.PULSE_EDGE.fetch('https://pulse-duo-edge.internal/push/notify', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify({ title, body, tag, url, onlyUser, urgency, data })
+    });
+    const out = await res.json().catch(() => ({}));
+    return { ok: res.ok && Boolean(out.ok), status: res.status, ...out };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err).slice(0, 120) };
+  }
+}
+
+async function dispatchGitHubPoller(env, mode = 'poll') {
+  const pat = String(env.GITHUB_PAT || '').trim();
+  if (!pat) return { ok: false, status: 0, error: 'github_pat_missing' };
+  const repo = String(env.GITHUB_REPO || 'tabakman2-rgb/spareeat-radar').trim();
+  const workflow = String(env.GITHUB_WORKFLOW || 'spareeat-poller.yml').trim();
+  const url = `https://api.github.com/repos/${repo}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`;
+
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${pat}`,
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': 'spareeat-radar-worker/1.1',
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ ref: 'main', inputs: { mode } })
+    });
+    if (res.status === 204 || res.ok) return { ok: true, status: res.status };
+    const snip = (await res.text().catch(() => '')).slice(0, 160);
+    return { ok: false, status: res.status, error: snip || `HTTP_${res.status}` };
+  } catch (err) {
+    return { ok: false, status: 0, error: String(err?.message || err).slice(0, 120) };
+  }
+}
+
+export default {
+  async fetch(req, env, ctx) {
+    if (req.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: corsHeaders(req, env) });
+    }
+
+    const url = new URL(req.url);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+    const nowMs = Date.now();
+
+    try {
+      // --- PUBLIC HEALTH ---
+      if (req.method === 'GET' && path === '/health') {
+        const state = await loadState(env);
+        const armed = getArmedWatches(state, nowMs);
+        const due = armed.filter(w => isWatchDue(w, nowMs));
+        return jsonResp(req, {
+          ok: true,
+          version: VERSION,
+          colo: req.cf?.colo || 'unknown',
+          israelDate: todayIsraelISO(0, nowMs),
+          israelTime: nowTimeIsrael(nowMs),
+          quietHours: isQuietHoursIsrael(nowMs),
+          activeWatches: armed.length,
+          dueWatches: due.length,
+          sleepingWatches: armed.length - due.length,
+          maxActiveWatches: MAX_ACTIVE_WATCHES,
+          bindings: {
+            kv: Boolean(env.SPAREEAT_KV),
+            pulseEdge: Boolean(env.PULSE_EDGE),
+            pulseToken: Boolean(env.PULSE_EDGE_TOKEN),
+            pollerSecret: Boolean(env.POLLER_SECRET),
+            githubPat: Boolean(env.GITHUB_PAT)
+          },
+          meta: {
+            lastIngestAtMs: state.meta.lastIngestAtMs,
+            lastCatalogSyncAtMs: state.meta.lastCatalogSyncAtMs,
+            consecutiveErrors: state.meta.consecutiveErrors
+          }
+        }, 200, env);
+      }
+
+      // --- POLLER ROUTES (GitHub Actions) ---
+      if (path.startsWith('/poller/')) {
+        if (!checkBearer(req, env.POLLER_SECRET)) {
+          return jsonResp(req, { error: 'unauthorized_poller' }, 401, env);
+        }
+
+        if (req.method === 'GET' && path === '/poller/targets') {
+          const state = await loadState(env);
+          const expiredAny = expireOverdueWatches(state, nowMs);
+          if (expiredAny) await saveState(env, state);
+
+          const due = getDueArmedWatches(state, nowMs);
+          const seen = new Set();
+          const targets = [];
+          for (const w of due) {
+            const skey = getWatchStoreKey(w);
+            if (!skey || seen.has(skey)) continue;
+            seen.add(skey);
+            targets.push({
+              storeKey: skey,
+              storeId: Number(w.storeId) || 0,
+              storeName: w.storeName || ''
+            });
+          }
+          return jsonResp(req, {
+            ok: true,
+            userAgent: state.meta.userAgent || DEFAULT_UA,
+            coords: DEFAULT_COORDS,
+            targets,
+            dueWatchCount: due.length,
+            totalArmedCount: getArmedWatches(state, nowMs).length
+          }, 200, env);
+        }
+
+        if (req.method === 'POST' && path === '/poller/ingest') {
+          const body = await req.json().catch(() => null);
+          if (!body || !Array.isArray(body.results)) {
+            return jsonResp(req, { error: 'invalid_ingest_body' }, 400, env);
           }
 
-          # 1. Fetch targets + dynamic UA from Worker
-          status, cfg = http_json(f"{RADAR_URL}/poller/targets", "GET", radar_headers, timeout=12)
-          if status != 200 or not cfg.get("ok"):
-              print(f"ERROR: targets fetch failed status={status}")
-              sys.exit(1)
+          const state = await loadState(env);
+          let needsKvWrite = expireOverdueWatches(state, nowMs);
 
-          ua = cfg.get("userAgent") or DEFAULT_UA
-          coords = cfg.get("coords") or {"lat": 32.8748, "lng": 35.0939}
-          store_ids = [int(x) for x in (cfg.get("storeIds") or []) if int(x) > 0]
+          // Handle top-level GetSearchResults failure (e.g. WAF or expired token)
+          if (body.pollError) {
+            state.meta.consecutiveErrors = (Number(state.meta.consecutiveErrors) || 0) + 1;
+            state.meta.lastErrorDetail = String(body.pollError).slice(0, 100);
+            state.meta.lastIngestAtMs = nowMs;
+            needsKvWrite = true;
 
-          se_headers = {
-              "Content-Type": "application/json",
-              "Accept": "*/*",
-              "Accept-Language": "he-IL;q=1.0",
-              "User-Agent": ua,
+            let sendWafAlert = false;
+            if (state.meta.consecutiveErrors >= 3 && (nowMs - (Number(state.meta.wafAlertSentAtMs) || 0)) >= WAF_ALERT_COOLDOWN_MS) {
+              state.meta.wafAlertSentAtMs = nowMs;
+              sendWafAlert = true;
+            }
+            await saveState(env, state);
+            if (sendWafAlert) {
+              await sendPulsePush(env, {
+                title: '⚠️ שגיאת סריקה ב-SpareEat Radar',
+                body: `3 שגיאות רצופות (${state.meta.lastErrorDetail}). בדוק טוקן או לוג ב-GitHub Actions.`,
+                tag: 'spareeat-waf-error',
+                url: './?tab=spareeat',
+                onlyUser: 'ronen',
+                urgency: 'normal'
+              });
+            }
+            return jsonResp(req, { ok: false, recordedError: true, consecutiveErrors: state.meta.consecutiveErrors }, 200, env);
           }
 
-          # 2. Poll active watches
-          if RUN_MODE in ("poll", "both"):
-              if not store_ids:
-                  print("mode=poll targets=0 skipped=true")
-              else:
-                  def poll_one(sid):
-                      code, data = http_json(
-                          "https://api.spareeat.com/api/Search/Box",
-                          "POST",
-                          se_headers,
-                          {"Id": sid, "Latitude": coords["lat"], "Longitude": coords["lng"]},
-                          timeout=12,
-                      )
-                      if code == 200 and isinstance(data, dict) and data.get("Id"):
-                          return {"storeId": sid, "ok": True, "httpStatus": 200, "box": data}
-                      return {"storeId": sid, "ok": False, "httpStatus": code, "error": data.get("error", f"HTTP_{code}")}
+          if (state.meta.consecutiveErrors > 0) {
+            state.meta.consecutiveErrors = 0;
+            state.meta.lastErrorDetail = '';
+            needsKvWrite = true;
+          }
+          state.meta.lastIngestAtMs = nowMs;
 
-                  results = []
-                  with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(store_ids))) as pool:
-                      for res in pool.map(poll_one, store_ids):
-                          results.append(res)
+          const byKey = new Map();
+          const byPid = new Map();
+          for (const row of body.results) {
+            if (row?.storeKey) byKey.set(String(row.storeKey), row);
+            if (Number(row?.storeId) > 0) byPid.set(Number(row.storeId), row);
+          }
 
-                  ing_status, ing_resp = http_json(
-                      f"{RADAR_URL}/poller/ingest",
-                      "POST",
-                      radar_headers,
-                      {"runId": RUN_ID, "results": results},
-                      timeout=15,
-                  )
-                  ok_n = sum(1 for r in results if r["ok"])
-                  err_n = len(results) - ok_n
-                  trig_n = ing_resp.get("triggeredCount", 0) if isinstance(ing_resp, dict) else 0
-                  print(f"mode=poll targets={len(store_ids)} ok={ok_n} err={err_n} ingest={ing_status} triggered={trig_n}")
-                  if ing_status != 200:
-                      sys.exit(1)
+          const newlyTriggered = [];
+          let sleepingCount = 0;
 
-          # 3. Sync 886-store catalog on demand / weekly
-          if RUN_MODE in ("catalog", "both"):
-              if not SPAREEAT_TOKEN:
-                  print("ERROR: Missing SPAREEAT_TOKEN for catalog sync")
-                  sys.exit(1)
-              c_status, c_data = http_json(
-                  "https://api.spareeat.com/api/Search/GetSearchResults",
-                  "POST",
-                  se_headers,
-                  {"Token": SPAREEAT_TOKEN, "Latitude": coords["lat"], "Longitude": coords["lng"]},
-                  timeout=25,
-              )
-              if c_status != 200 or not isinstance(c_data, dict):
-                  print(f"ERROR: catalog fetch failed status={c_status}")
-                  sys.exit(1)
+          for (const w of getDueArmedWatches(state, nowMs)) {
+            const skey = getWatchStoreKey(w);
+            const row = byKey.get(skey) || (Number(w.storeId) > 0 ? byPid.get(Number(w.storeId)) : null);
+            if (!row || !row.ok) continue;
 
-              raw_list = c_data.get("Results") or []
-              slim = []
-              seen = set()
-              for r in raw_list:
-                  pid = r.get("ProductId")
-                  if not pid or pid in seen:
-                      continue
-                  seen.add(pid)
-                  logo_raw = str(r.get("Logo") or "").replace("http://", "https://")
-                  logo_rel = logo_raw[len(LOGO_PREFIX):] if logo_raw.startswith(LOGO_PREFIX) else logo_raw
-                  slim.append({
-                      "id": int(pid),
-                      "n": str(r.get("HebrewRestaurantName") or r.get("RestaurantName") or "").strip(),
-                      "en": str(r.get("RestaurantName") or "").strip(),
-                      "t": str(r.get("Type") or "").strip(),
-                      "lat": round(float(r.get("Latitude") or 0), 4),
-                      "lng": round(float(r.get("Longitude") or 0), 4),
-                      "p": round(float(r.get("Price") or 0), 1),
-                      "d": round(float(r.get("Distance") or 0), 1),
-                      "lg": logo_rel,
-                  })
+            const boxes = Array.isArray(row.boxes) ? row.boxes : (row.box ? [row.box] : []);
+            w.lastCheckedAtMs = nowMs;
+            w.updatedAtMs = nowMs;
 
-              up_status, up_resp = http_json(
-                  f"{RADAR_URL}/poller/catalog",
-                  "POST",
-                  radar_headers,
-                  {"count": len(slim), "items": slim},
-                  timeout=20,
-              )
-              print(f"mode=catalog fetched={len(slim)} upload={up_status}")
-              if up_status != 200:
-                  sys.exit(1)
-          EOF
+            if (boxes.length === 0) {
+              if (w.wakeAtMs && nowMs >= Number(w.wakeAtMs)) {
+                w.wakeAtMs = 0;
+                needsKvWrite = true;
+              }
+              continue;
+            }
+
+            // Extract live metadata from rows
+            const primaryBox = boxes.find(b => b.ProductId) || boxes[0];
+            const liveName = String(primaryBox.HebrewRestaurantName || primaryBox.RestaurantName || w.storeName || '').trim();
+            const liveLogo = normalizeLogoRel(primaryBox.Logo || w.logo || '');
+            const livePid = Number(primaryBox.ProductId) || Number(w.storeId) || 0;
+            if (liveName && liveName !== w.storeName) { w.storeName = liveName; needsKvWrite = true; }
+            if (liveLogo && liveLogo !== w.logo) { w.logo = liveLogo; needsKvWrite = true; }
+            if (livePid > 0 && livePid !== Number(w.storeId)) { w.storeId = livePid; needsKvWrite = true; }
+
+            // Evaluate every box for this store
+            const evaluated = boxes.map(b => ({ box: b, ev: evaluateBoxAvailability(b, nowMs) }));
+            const matchingTarget = w.targetDate
+              ? evaluated.filter(x => x.ev.pickupDate === w.targetDate)
+              : evaluated;
+
+            const openCandidates = matchingTarget.filter(x => x.ev.available);
+            const bestOpen = openCandidates.sort((a, b) => b.ev.itemsLeft - a.ev.itemsLeft)[0] || null;
+            const totalOpenItems = openCandidates.reduce((sum, x) => sum + x.ev.itemsLeft, 0);
+
+            const summaryEv = bestOpen?.ev || evaluated[0].ev;
+            const livePrice = Number(bestOpen?.box?.Price || primaryBox.Price) || w.lastPrice || 0;
+
+            if (w.lastItemsLeft !== totalOpenItems || w.lastPickupWindow !== summaryEv.pickupWindow) {
+              needsKvWrite = true;
+            }
+            w.lastItemsLeft = totalOpenItems;
+            w.lastPrice = livePrice;
+            w.lastPickupWindow = summaryEv.pickupWindow;
+            w.lastPickupDate = summaryEv.pickupDate;
+
+            // Find earliest future NextPickupHour across rows
+            let earliestNextStr = '';
+            let earliestNextMs = 0;
+            for (const b of boxes) {
+              const nh = String(b.NextPickupHour || '').trim();
+              const nhMs = parseIsraelIsoToUtcMs(nh);
+              if (nhMs > nowMs && (!earliestNextMs || nhMs < earliestNextMs)) {
+                earliestNextMs = nhMs;
+                earliestNextStr = nh.slice(0, 19);
+              }
+            }
+            if (earliestNextStr !== (w.nextPickupHour || '')) {
+              w.nextPickupHour = earliestNextStr;
+              needsKvWrite = true;
+            }
+
+            // Handle ignoreCurrentPending (wait for next opening)
+            if (w.ignoreCurrentPending) {
+              w.ignoreCurrentPending = false;
+              if (bestOpen && bestOpen.ev.pickupKey) {
+                w.ignorePickupKey = bestOpen.ev.pickupKey;
+                needsKvWrite = true;
+                continue;
+              }
+              needsKvWrite = true;
+            }
+
+            // Trigger if open & not ignored
+            if (bestOpen && (!w.ignorePickupKey || bestOpen.ev.pickupKey !== w.ignorePickupKey)) {
+              const b = bestOpen.box;
+              const ev = bestOpen.ev;
+              w.status = 'TRIGGERED';
+              w.wakeAtMs = 0;
+              w.triggeredAtMs = nowMs;
+              w.triggerDetail = {
+                itemsLeft: totalOpenItems,
+                price: Number(b.Price) || livePrice,
+                boxName: String(b.BoxName || 'סל הפתעה').slice(0, 60),
+                pickupDate: ev.pickupDate,
+                pickupWindow: ev.pickupWindow,
+                tommorowBox: Boolean(b.TommorowBox)
+              };
+              needsKvWrite = true;
+              newlyTriggered.push({ watch: w, detail: w.triggerDetail });
+              continue;
+            }
+
+            // Smart sleep: ONLY when store is genuinely CLOSED (no ProductId / no active PickupDate)
+            const isStrictlyClosed = boxes.every(b => !b.ProductId && !b.PickupDate);
+            if (isStrictlyClosed && earliestNextMs > nowMs) {
+              const smartWakeMs = earliestNextMs - SMART_WAKE_LEAD_MS;
+              const nextDateIso = earliestNextStr.slice(0, 10);
+              const withinTarget = !w.targetDate || nextDateIso <= w.targetDate;
+              if (withinTarget && smartWakeMs > (nowMs + SMART_WAKE_MIN_GAP_MS)) {
+                if (Number(w.wakeAtMs) !== smartWakeMs) {
+                  w.wakeAtMs = smartWakeMs;
+                  needsKvWrite = true;
+                }
+                sleepingCount++;
+                continue;
+              }
+            }
+
+            // Clear expired wakeAtMs so normal 3-min polling continues
+            if (w.wakeAtMs && nowMs >= Number(w.wakeAtMs)) {
+              w.wakeAtMs = 0;
+              needsKvWrite = true;
+            }
+          }
+
+          if (!needsKvWrite && (nowMs - (Number(state.meta.lastHeartbeatWriteAtMs) || 0)) >= HEARTBEAT_WRITE_INTERVAL_MS) {
+            state.meta.lastHeartbeatWriteAtMs = nowMs;
+            needsKvWrite = true;
+          }
+
+          if (needsKvWrite) {
+            await saveState(env, state);
+          }
+
+          const pushResults = [];
+          for (const { watch, detail } of newlyTriggered) {
+            const bagsTxt = detail.itemsLeft === 1 ? 'נפתח סל אחד!' : `נפתחו ${detail.itemsLeft} סלים!`;
+            const priceTxt = detail.price > 0 ? `₪${Math.round(detail.price)}` : '';
+            const todayIso = todayIsraelISO(0, nowMs);
+            let dayTag = '';
+            if (detail.pickupDate && detail.pickupDate === addDaysISO(todayIso, 1)) dayTag = ' (למחר)';
+            else if (detail.pickupDate && detail.pickupDate > todayIso) dayTag = ` (${detail.pickupDate.slice(8, 10)}/${detail.pickupDate.slice(5, 7)})`;
+            const winTxt = detail.pickupWindow ? `איסוף ${detail.pickupWindow}${dayTag}` : dayTag.trim();
+            const bodyParts = [bagsTxt, priceTxt, winTxt].filter(Boolean).join(' • ');
+
+            const pRes = await sendPulsePush(env, {
+              title: `🥐 ${watch.storeName} — יש מלאי ב-SpareEat!`,
+              body: bodyParts,
+              tag: `spareeat-${watch.watchId}`,
+              url: `./?tab=spareeat&watchId=${encodeURIComponent(watch.watchId)}`,
+              onlyUser: (watch.who === 'ronen' || watch.who === 'adi') ? watch.who : null,
+              urgency: 'high',
+              data: { kind: 'spareeat_alert', watchId: watch.watchId, storeKey: getWatchStoreKey(watch) }
+            });
+            pushResults.push({ watchId: watch.watchId, storeKey: getWatchStoreKey(watch), pushOk: pRes.ok, sent: pRes.sent || 0 });
+          }
+
+          return jsonResp(req, {
+            ok: true,
+            checked: body.results.length,
+            triggeredCount: newlyTriggered.length,
+            sleepingCount,
+            kvWritten: needsKvWrite,
+            pushResults
+          }, 200, env);
+        }
+
+        if (req.method === 'POST' && path === '/poller/catalog') {
+          const body = await req.json().catch(() => null);
+          if (!body || !Array.isArray(body.items) || body.items.length === 0) {
+            return jsonResp(req, { error: 'invalid_catalog_payload' }, 400, env);
+          }
+          const catalogDoc = {
+            version: 2,
+            updatedAtMs: nowMs,
+            count: body.items.length,
+            logoPrefix: LOGO_PREFIX,
+            items: body.items
+          };
+          await env.SPAREEAT_KV.put(CATALOG_KEY, JSON.stringify(catalogDoc));
+          const state = await loadState(env);
+          state.meta.lastCatalogSyncAtMs = nowMs;
+          await saveState(env, state);
+          return jsonResp(req, { ok: true, count: catalogDoc.count, updatedAtMs: nowMs }, 200, env);
+        }
+
+        return jsonResp(req, { error: 'poller_route_not_found' }, 404, env);
+      }
+
+      // --- PULSE DUO AUTHENTICATED ROUTES ---
+      if (!checkBearer(req, env.PULSE_EDGE_TOKEN)) {
+        return jsonResp(req, { error: 'unauthorized' }, 401, env);
+      }
+
+      // GET /watches
+      if (req.method === 'GET' && path === '/watches') {
+        const state = await loadState(env);
+        const expiredAny = expireOverdueWatches(state, nowMs);
+        if (expiredAny) await saveState(env, state);
+        const list = Object.values(state.items).sort(
+          (a, b) => (Number(b.updatedAtMs || b.createdAtMs) || 0) - (Number(a.updatedAtMs || a.createdAtMs) || 0)
+        );
+        const armed = list.filter(w => w.status === 'ARMED');
+        return jsonResp(req, {
+          ok: true,
+          activeCount: armed.length,
+          maxActiveWatches: MAX_ACTIVE_WATCHES,
+          watches: list,
+          favorites: state.favorites,
+          meta: {
+            lastIngestAtMs: state.meta.lastIngestAtMs,
+            lastCatalogSyncAtMs: state.meta.lastCatalogSyncAtMs,
+            consecutiveErrors: state.meta.consecutiveErrors,
+            quietHours: isQuietHoursIsrael(nowMs)
+          }
+        }, 200, env);
+      }
+
+      // POST /watches (supports storeKey for closed stores, targetDate, 48h default, soft cap 10)
+      if (req.method === 'POST' && path === '/watches') {
+        const body = await req.json().catch(() => null);
+        const rawKey = String(body?.storeKey || '').trim();
+        const storeId = Math.max(0, Math.floor(Number(body?.storeId) || 0));
+        const storeKey = SAFE_KEY_RE.test(rawKey) ? rawKey : (storeId > 0 ? `pid_${storeId}` : '');
+        if (!storeKey) return jsonResp(req, { error: 'invalid_store_key' }, 400, env);
+
+        const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(String(body?.targetDate || '').trim())
+          ? String(body.targetDate).trim()
+          : '';
+        const ttlMode = targetDate ? 'target' : (['today', '48h', '7d'].includes(body?.ttlMode) ? body.ttlMode : '48h');
+        const expiresAtMs = computeExpiryMs(ttlMode, nowMs, targetDate);
+        if (expiresAtMs <= nowMs) {
+          return jsonResp(req, { error: 'target_date_in_past' }, 400, env);
+        }
+        const startAtMs = targetDate ? computeTargetStartMs(targetDate) : 0;
+
+        const state = await loadState(env);
+        expireOverdueWatches(state, nowMs);
+
+        const armedNow = getArmedWatches(state, nowMs);
+        const existingArmed = armedNow.find(
+          w => getWatchStoreKey(w) === storeKey && String(w.targetDate || '') === targetDate
+        );
+
+        if (!existingArmed && armedNow.length >= MAX_ACTIVE_WATCHES) {
+          return jsonResp(req, { error: 'max_active_watches_reached', limit: MAX_ACTIVE_WATCHES }, 409, env);
+        }
+
+        const who = resolveUser(req, body?.who);
+        const storeName = String(body?.storeName || existingArmed?.storeName || `חנות #${storeId || storeKey}`).trim().slice(0, 80);
+        const logo = normalizeLogoRel(body?.logo || existingArmed?.logo || '');
+
+        let watch;
+        if (existingArmed) {
+          existingArmed.who = who;
+          existingArmed.ttlMode = ttlMode;
+          existingArmed.targetDate = targetDate;
+          existingArmed.startAtMs = startAtMs;
+          existingArmed.expiresAtMs = expiresAtMs;
+          existingArmed.wakeAtMs = 0;
+          existingArmed.updatedAtMs = nowMs;
+          watch = existingArmed;
+        } else {
+          const watchId = `w_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+          watch = {
+            watchId,
+            storeKey,
+            storeId,
+            storeName,
+            logo,
+            who,
+            status: 'ARMED',
+            ttlMode,
+            targetDate,
+            startAtMs,
+            wakeAtMs: 0,
+            nextPickupHour: String(body?.nextPickupHour || '').slice(0, 19),
+            createdAtMs: nowMs,
+            updatedAtMs: nowMs,
+            expiresAtMs,
+            ignoreCurrentPending: Boolean(body?.ignoreCurrent),
+            ignorePickupKey: '',
+            lastCheckedAtMs: 0,
+            lastItemsLeft: null,
+            lastPrice: Number(body?.price) || 0,
+            lastPickupWindow: '',
+            lastPickupDate: '',
+            triggeredAtMs: 0,
+            triggerDetail: null
+          };
+          state.items[watchId] = watch;
+        }
+
+        upsertFavorite(state, { storeKey, storeId, storeName, logo, price: body?.price });
+
+        const dueImmediately = isWatchDue(watch, nowMs);
+        let dispatched = false;
+        if (dueImmediately && (nowMs - (Number(state.meta.lastDispatchAtMs) || 0)) >= IMMEDIATE_DISPATCH_DEBOUNCE_MS) {
+          state.meta.lastDispatchAtMs = nowMs;
+          dispatched = true;
+        }
+        await saveState(env, state);
+
+        let dispatchRes = null;
+        if (dispatched) {
+          const op = dispatchGitHubPoller(env, 'poll');
+          if (body?.waitDispatch) dispatchRes = await op;
+          else if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(op);
+          else dispatchRes = await op;
+        }
+
+        return jsonResp(req, { ok: true, watch, dispatched, scheduledSleep: !dueImmediately, dispatchRes }, 201, env);
+      }
+
+      // DELETE /watches/:id & POST /watches/:id/rearm
+      const watchMatch = path.match(/^\/watches\/([^/]+?)(?:\/(rearm))?$/);
+      if (watchMatch) {
+        const watchId = decodeURIComponent(watchMatch[1]);
+        const subAction = watchMatch[2] || '';
+        const state = await loadState(env);
+        expireOverdueWatches(state, nowMs);
+        const w = state.items[watchId];
+        if (!w) return jsonResp(req, { error: 'watch_not_found' }, 404, env);
+
+        if (req.method === 'DELETE' && !subAction) {
+          if (url.searchParams.get('hard') === '1') {
+            delete state.items[watchId];
+          } else {
+            w.status = 'CANCELED';
+            w.wakeAtMs = 0;
+            w.updatedAtMs = nowMs;
+          }
+          await saveState(env, state);
+          return jsonResp(req, { ok: true, watchId, status: url.searchParams.get('hard') === '1' ? 'DELETED' : 'CANCELED' }, 200, env);
+        }
+
+        if (req.method === 'POST' && subAction === 'rearm') {
+          const body = await req.json().catch(() => ({}));
+          if (w.status !== 'ARMED' && getArmedWatches(state, nowMs).length >= MAX_ACTIVE_WATCHES) {
+            return jsonResp(req, { error: 'max_active_watches_reached', limit: MAX_ACTIVE_WATCHES }, 409, env);
+          }
+
+          const todayIso = todayIsraelISO(0, nowMs);
+          let targetDate = /^\d{4}-\d{2}-\d{2}$/.test(String(body?.targetDate || '').trim())
+            ? String(body.targetDate).trim()
+            : (w.targetDate && w.targetDate >= todayIso ? w.targetDate : '');
+          const ttlMode = targetDate ? 'target' : (['today', '48h', '7d'].includes(body?.ttlMode) ? body.ttlMode : '48h');
+
+          if (['ronen', 'adi', 'both'].includes(body?.who)) w.who = body.who;
+          w.status = 'ARMED';
+          w.ttlMode = ttlMode;
+          w.targetDate = targetDate;
+          w.startAtMs = targetDate ? computeTargetStartMs(targetDate) : 0;
+          w.wakeAtMs = 0;
+          w.expiresAtMs = computeExpiryMs(ttlMode, nowMs, targetDate);
+          w.ignoreCurrentPending = Boolean(body?.ignoreCurrent);
+          w.ignorePickupKey = '';
+          w.triggeredAtMs = 0;
+          w.triggerDetail = null;
+          w.updatedAtMs = nowMs;
+
+          const dueImmediately = isWatchDue(w, nowMs);
+          let dispatched = false;
+          if (dueImmediately && (nowMs - (Number(state.meta.lastDispatchAtMs) || 0)) >= IMMEDIATE_DISPATCH_DEBOUNCE_MS) {
+            state.meta.lastDispatchAtMs = nowMs;
+            dispatched = true;
+          }
+          await saveState(env, state);
+
+          if (dispatched) {
+            const op = dispatchGitHubPoller(env, 'poll');
+            if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(op);
+            else await op;
+          }
+          return jsonResp(req, { ok: true, watch: w, dispatched, scheduledSleep: !dueImmediately }, 200, env);
+        }
+      }
+
+      // --- SHARED JOURNAL (favorites, order counts, internal ratings & notes) ---
+      if (req.method === 'GET' && path === '/journal') {
+        const journal = await loadJournal(env);
+        const entries = Object.values(journal.entries).sort((a, b) => {
+          const ordDiff = (Number(b.orderCount) || 0) - (Number(a.orderCount) || 0);
+          if (ordDiff !== 0) return ordDiff;
+          const favDiff = (b.favorite ? 1 : 0) - (a.favorite ? 1 : 0);
+          if (favDiff !== 0) return favDiff;
+          return (Number(b.lastOrderedAtMs || b.updatedAtMs) || 0) - (Number(a.lastOrderedAtMs || a.updatedAtMs) || 0);
+        });
+        return jsonResp(req, { ok: true, updatedAtMs: journal.updatedAtMs, entries }, 200, env);
+      }
+
+      const journalMatch = path.match(/^\/journal\/([^/]+)$/);
+      if (journalMatch) {
+        const storeKey = decodeURIComponent(journalMatch[1]);
+        if (!SAFE_KEY_RE.test(storeKey)) {
+          return jsonResp(req, { error: 'invalid_store_key' }, 400, env);
+        }
+
+        if (req.method === 'POST') {
+          const body = await req.json().catch(() => ({}));
+          const journal = await loadJournal(env);
+          const cur = journal.entries[storeKey] || {
+            storeKey,
+            storeId: 0,
+            storeName: '',
+            logo: '',
+            price: 0,
+            orderCount: 0,
+            rating: 0,
+            note: '',
+            favorite: false,
+            hasPhoto: false,
+            photoUpdatedAtMs: 0,
+            lastOrderedAtMs: 0,
+            lastOrderedBy: '',
+            updatedAtMs: 0
+          };
+
+          if (body.storeName) cur.storeName = String(body.storeName).trim().slice(0, 80);
+          if (body.storeId !== undefined) cur.storeId = Math.max(0, Math.floor(Number(body.storeId) || 0));
+          if (body.logo !== undefined) cur.logo = normalizeLogoRel(body.logo);
+          if (body.price !== undefined) cur.price = Math.max(0, Number(body.price) || 0);
+          if (body.rating !== undefined) {
+            const r = Number(body.rating);
+            cur.rating = Number.isFinite(r) ? Math.min(5, Math.max(0, Math.round(r * 2) / 2)) : cur.rating;
+          }
+          if (body.note !== undefined) cur.note = String(body.note || '').trim().slice(0, 280);
+          if (body.favorite !== undefined) cur.favorite = Boolean(body.favorite);
+
+          const actor = resolveUser(req, body.who);
+          if (body.incrementOrder) {
+            cur.orderCount = (Number(cur.orderCount) || 0) + 1;
+            cur.lastOrderedAtMs = nowMs;
+            cur.lastOrderedBy = actor;
+          } else if (body.orderCount !== undefined) {
+            cur.orderCount = Math.max(0, Math.floor(Number(body.orderCount) || 0));
+          }
+
+          cur.updatedAtMs = nowMs;
+          journal.entries[storeKey] = cur;
+          await saveJournal(env, journal);
+          return jsonResp(req, { ok: true, entry: cur }, 200, env);
+        }
+
+        if (req.method === 'DELETE') {
+          const journal = await loadJournal(env);
+          const existed = Boolean(journal.entries[storeKey]);
+          if (existed) {
+            const hadPhoto = Boolean(journal.entries[storeKey].hasPhoto);
+            delete journal.entries[storeKey];
+            await saveJournal(env, journal);
+            if (hadPhoto) await env.SPAREEAT_KV.delete(`${PHOTO_PREFIX}${storeKey}`);
+          }
+          return jsonResp(req, { ok: true, deleted: existed, storeKey }, 200, env);
+        }
+      }
+
+      // --- STORE BASKET PHOTOS (stored separately from state_v1) ---
+      const photoMatch = path.match(/^\/photos\/([^/]+)$/);
+      if (photoMatch) {
+        const storeKey = decodeURIComponent(photoMatch[1]);
+        if (!SAFE_KEY_RE.test(storeKey)) {
+          return jsonResp(req, { error: 'invalid_store_key' }, 400, env);
+        }
+        const kvPhotoKey = `${PHOTO_PREFIX}${storeKey}`;
+
+        if (req.method === 'GET') {
+          const res = await env.SPAREEAT_KV.getWithMetadata(kvPhotoKey, { type: 'arrayBuffer' });
+          if (!res || !res.value) return jsonResp(req, { error: 'photo_not_found' }, 404, env);
+          return new Response(res.value, {
+            status: 200,
+            headers: {
+              'Content-Type': res.metadata?.contentType || 'image/jpeg',
+              'Cache-Control': 'private, max-age=604800',
+              ...corsHeaders(req, env)
+            }
+          });
+        }
+
+        if (req.method === 'POST') {
+          const ct = (req.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+          if (!['image/webp', 'image/jpeg', 'image/png'].includes(ct)) {
+            return jsonResp(req, { error: 'unsupported_image_type' }, 415, env);
+          }
+          const buf = await req.arrayBuffer();
+          if (!buf || buf.byteLength === 0) return jsonResp(req, { error: 'empty_photo' }, 400, env);
+          if (buf.byteLength > MAX_PHOTO_BYTES) {
+            return jsonResp(req, { error: 'photo_too_large', maxBytes: MAX_PHOTO_BYTES }, 413, env);
+          }
+
+          await env.SPAREEAT_KV.put(kvPhotoKey, buf, {
+            metadata: { contentType: ct, updatedAtMs: nowMs, size: buf.byteLength }
+          });
+
+          const journal = await loadJournal(env);
+          if (!journal.entries[storeKey]) {
+            journal.entries[storeKey] = {
+              storeKey, storeId: 0, storeName: '', logo: '', price: 0,
+              orderCount: 0, rating: 0, note: '', favorite: false,
+              hasPhoto: true, photoUpdatedAtMs: nowMs,
+              lastOrderedAtMs: 0, lastOrderedBy: '', updatedAtMs: nowMs
+            };
+          } else {
+            journal.entries[storeKey].hasPhoto = true;
+            journal.entries[storeKey].photoUpdatedAtMs = nowMs;
+            journal.entries[storeKey].updatedAtMs = nowMs;
+          }
+          await saveJournal(env, journal);
+
+          return jsonResp(req, { ok: true, storeKey, size: buf.byteLength, contentType: ct, photoUpdatedAtMs: nowMs }, 200, env);
+        }
+
+        if (req.method === 'DELETE') {
+          await env.SPAREEAT_KV.delete(kvPhotoKey);
+          const journal = await loadJournal(env);
+          if (journal.entries[storeKey]) {
+            journal.entries[storeKey].hasPhoto = false;
+            journal.entries[storeKey].photoUpdatedAtMs = 0;
+            journal.entries[storeKey].updatedAtMs = nowMs;
+            await saveJournal(env, journal);
+          }
+          return jsonResp(req, { ok: true, storeKey, deleted: true }, 200, env);
+        }
+      }
+
+      // --- CATALOG & UTILITY ROUTES ---
+      if (req.method === 'GET' && path === '/catalog') {
+        const raw = await env.SPAREEAT_KV.get(CATALOG_KEY);
+        if (!raw) return jsonResp(req, { ok: true, empty: true, count: 0, items: [] }, 200, env);
+        return new Response(raw, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'private, max-age=300',
+            ...corsHeaders(req, env)
+          }
+        });
+      }
+
+      if (req.method === 'POST' && path === '/catalog/refresh') {
+        const res = await dispatchGitHubPoller(env, 'catalog');
+        return jsonResp(req, { ok: res.ok, dispatch: res }, res.ok ? 202 : 502, env);
+      }
+
+      if (req.method === 'POST' && path === '/poll-now') {
+        const res = await dispatchGitHubPoller(env, 'poll');
+        return jsonResp(req, { ok: res.ok, dispatch: res }, res.ok ? 202 : 502, env);
+      }
+
+      if (req.method === 'POST' && path === '/config') {
+        const body = await req.json().catch(() => ({}));
+        const state = await loadState(env);
+        if (typeof body?.userAgent === 'string' && body.userAgent.trim().length > 10) {
+          state.meta.userAgent = body.userAgent.trim().slice(0, 180);
+          await saveState(env, state);
+        }
+        return jsonResp(req, { ok: true, userAgent: state.meta.userAgent }, 200, env);
+      }
+
+      return jsonResp(req, { error: 'not_found' }, 404, env);
+    } catch (err) {
+      return jsonResp(req, { error: 'internal_error', detail: String(err?.message || err).slice(0, 120) }, 500, env);
+    }
+  },
+
+  async scheduled(event, env, ctx) {
+    const nowMs = Date.now();
+    const state = await loadState(env);
+    let dirty = expireOverdueWatches(state, nowMs);
+
+    if (isQuietHoursIsrael(nowMs)) {
+      if (dirty) await saveState(env, state);
+      return;
+    }
+
+    const due = getDueArmedWatches(state, nowMs);
+    const catalogAgeMs = state.meta.lastCatalogSyncAtMs > 0 ? (nowMs - state.meta.lastCatalogSyncAtMs) : 0;
+    const needsCatalogRefresh = catalogAgeMs > CATALOG_STALE_MS &&
+      (nowMs - (Number(state.meta.lastCatalogDispatchAtMs) || 0)) >= CATALOG_DISPATCH_COOLDOWN_MS;
+
+    if (due.length === 0 && !needsCatalogRefresh) {
+      if (dirty) await saveState(env, state);
+      return;
+    }
+
+    const mode = (due.length > 0 && needsCatalogRefresh)
+      ? 'both'
+      : (due.length > 0 ? 'poll' : 'catalog');
+
+    const res = await dispatchGitHubPoller(env, mode);
+
+    if (res.ok) {
+      if (mode === 'catalog' || mode === 'both') {
+        state.meta.lastCatalogDispatchAtMs = nowMs;
+        dirty = true;
+      }
+    } else if (res.status === 401 || res.status === 403) {
+      if ((nowMs - (Number(state.meta.patAlertSentAtMs) || 0)) >= PAT_ALERT_COOLDOWN_MS) {
+        state.meta.patAlertSentAtMs = nowMs;
+        dirty = true;
+        await sendPulsePush(env, {
+          title: '🔑 נדרש חידוש GitHub PAT ל-SpareEat',
+          body: `קריאת GitHub Actions נכשלה ב-HTTP ${res.status}. חדש את GITHUB_PAT ב-Cloudflare.`,
+          tag: 'spareeat-pat-expired',
+          url: './?tab=spareeat',
+          onlyUser: 'ronen',
+          urgency: 'normal'
+        });
+      }
+    }
+
+    if (dirty) await saveState(env, state);
+  }
+};
