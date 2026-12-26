@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Run mode (poll, catalog, both)"
+        description: "Run mode (poll, catalog, both, telemetry, recompute)"
         required: false
         default: poll
         type: choice
@@ -12,17 +12,19 @@ on:
           - poll
           - catalog
           - both
+          - telemetry
+          - recompute
 
 concurrency:
-  group: spareeat-poller-${{ github.event.inputs.mode || 'poll' }}
+  group: spareeat-poller-global
   cancel-in-progress: false
 
 jobs:
   run-poller:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 3
     steps:
-      - name: Execute Poller / Catalog Sync
+      - name: Execute Poller / Catalog / Timing Oracle Telemetry (v1.3.2)
         env:
           RADAR_URL: ${{ secrets.RADAR_WORKER_URL }}
           POLLER_SECRET: ${{ secrets.POLLER_SECRET }}
@@ -31,7 +33,9 @@ jobs:
           GH_RUN_ID: ${{ github.run_id }}
         run: |
           python3 - << 'EOF'
-          import hashlib, json, math, os, sys, urllib.error, urllib.request
+          import datetime, hashlib, json, math, os, random, sys, time, urllib.error, urllib.request
+          from concurrent.futures import ThreadPoolExecutor
+          from zoneinfo import ZoneInfo
 
           RADAR_URL = os.environ.get("RADAR_URL", "").strip().rstrip("/")
           POLLER_SECRET = os.environ.get("POLLER_SECRET", "").strip()
@@ -40,6 +44,43 @@ jobs:
           RUN_ID = os.environ.get("GH_RUN_ID", "")
           DEFAULT_UA = "SpareEat/17.5 (com-spareeat.SpareEat; build:1; iOS 26.6.2) Alamofire/5.10.2"
           LOGO_PREFIX = "https://api.spareeat.com/dyncontent/Restaurant/"
+          TZ_IL = ZoneInfo("Asia/Jerusalem")
+
+          # Bitmask flags for cal_stats_v2 stores[skey].fl
+          FL_FAST = 1
+          FL_DUAL_FRI = 2
+          FL_FRI_ANOM = 4
+          FL_MULTI_WAVE = 8
+          FL_ADV_DOMINANT = 16
+          FL_NIGHT_OPEN = 32
+
+          ISRAEL_HOLIDAYS = {
+              "2026-04-01": "erev", "2026-04-02": "hag", "2026-04-07": "erev", "2026-04-08": "hag",
+              "2026-04-22": "hag", "2026-05-21": "erev", "2026-05-22": "hag",
+              "2026-09-11": "erev", "2026-09-12": "hag", "2026-09-13": "hag",
+              "2026-09-20": "erev", "2026-09-21": "hag",
+              "2026-09-25": "erev", "2026-09-26": "hag", "2026-10-02": "erev", "2026-10-03": "hag",
+              "2027-04-21": "erev", "2027-04-22": "hag", "2027-04-27": "erev", "2027-04-28": "hag",
+              "2027-05-12": "hag", "2027-06-10": "erev", "2027-06-11": "hag",
+              "2027-10-01": "erev", "2027-10-02": "hag", "2027-10-03": "hag",
+              "2027-10-10": "erev", "2027-10-11": "hag",
+              "2027-10-15": "erev", "2027-10-16": "hag", "2027-10-22": "erev", "2027-10-23": "hag",
+              "2028-04-10": "erev", "2028-04-11": "hag", "2028-04-16": "erev", "2028-04-17": "hag",
+              "2028-05-02": "hag", "2028-05-30": "erev", "2028-05-31": "hag",
+              "2028-09-20": "erev", "2028-09-21": "hag", "2028-09-22": "hag",
+              "2028-09-29": "erev", "2028-09-30": "hag",
+              "2028-10-04": "erev", "2028-10-05": "hag", "2028-10-11": "erev", "2028-10-12": "hag",
+              "2029-03-30": "erev", "2029-03-31": "hag", "2029-04-05": "erev", "2029-04-06": "hag",
+              "2029-04-19": "hag", "2029-05-19": "erev", "2029-05-20": "hag",
+              "2029-09-09": "erev", "2029-09-10": "hag", "2029-09-11": "hag",
+              "2029-09-18": "erev", "2029-09-19": "hag",
+              "2029-09-23": "erev", "2029-09-24": "hag", "2029-09-30": "erev", "2029-10-01": "hag",
+              "2030-04-17": "erev", "2030-04-18": "hag", "2030-04-23": "erev", "2030-04-24": "hag",
+              "2030-05-08": "hag", "2030-06-06": "erev", "2030-06-07": "hag",
+              "2030-09-27": "erev", "2030-09-28": "hag", "2030-09-29": "hag",
+              "2030-10-06": "erev", "2030-10-07": "hag",
+              "2030-10-11": "erev", "2030-10-12": "hag", "2030-10-18": "erev", "2030-10-19": "hag",
+          }
 
           if not RADAR_URL or not POLLER_SECRET:
               print("ERROR: Missing RADAR_URL or POLLER_SECRET")
@@ -58,11 +99,42 @@ jobs:
               except Exception as e:
                   return 0, {"error": type(e).__name__}
 
+          def safe_float(val, default=0.0):
+              if val is None or val == "":
+                  return default
+              try:
+                  f = float(val)
+                  return f if math.isfinite(f) else default
+              except Exception:
+                  return default
+
+          def safe_int(val, default=0):
+              if val is None or val == "":
+                  return default
+              try:
+                  if isinstance(val, bool):
+                      return int(val)
+                  f = float(val)
+                  return int(f) if math.isfinite(f) else default
+              except Exception:
+                  return default
+
+          def parse_iso_date(s):
+              s = str(s or "").strip()[:10]
+              if len(s) != 10 or s[4] != "-" or s[7] != "-":
+                  return None
+              try:
+                  return datetime.date.fromisoformat(s)
+              except Exception:
+                  return None
+
           def make_store_key(r):
+              if not isinstance(r, dict):
+                  return ""
               name = str(r.get("HebrewRestaurantName") or r.get("RestaurantName") or "").strip().lower()
               name = " ".join(name.split())
-              lat = round(float(r.get("Latitude") or 0), 3)
-              lng = round(float(r.get("Longitude") or 0), 3)
+              lat = round(safe_float(r.get("Latitude"), 0.0), 3)
+              lng = round(safe_float(r.get("Longitude"), 0.0), 3)
               raw = f"{name}|{lat:.3f}|{lng:.3f}".encode("utf-8")
               return "s_" + hashlib.sha1(raw).hexdigest()[:12]
 
@@ -71,16 +143,724 @@ jobs:
               return s[len(LOGO_PREFIX):] if s.startswith(LOGO_PREFIX) else s
 
           def trunc_rate(val):
+              f = safe_float(val, 0.0)
+              return math.floor(f * 10.0 + 1e-9) / 10.0 if f > 0 else 0.0
+
+          def il_dt_from_ms(ms):
+              return datetime.datetime.fromtimestamp(ms / 1000.0, tz=TZ_IL)
+
+          def il_date_str(ms):
+              return il_dt_from_ms(ms).strftime("%Y-%m-%d")
+
+          def il_min_of_day(ms):
+              dt = il_dt_from_ms(ms)
+              return dt.hour * 60 + dt.minute
+
+          def il_dow(date_iso):
+              d = parse_iso_date(date_iso)
+              return ((d.weekday() + 1) % 7) if d else None
+
+          def date_add_days(date_iso, delta):
+              d = parse_iso_date(date_iso)
+              return (d + datetime.timedelta(days=delta)).isoformat() if d else ""
+
+          def hhmm_to_min(s):
+              s = str(s or "").strip()
+              if len(s) < 5 or ":" not in s:
+                  return None
               try:
-                  f = float(val or 0)
-                  return math.floor(f * 10.0 + 1e-9) / 10.0 if f > 0 else 0.0
+                  hh, mm = map(int, s[:5].split(":"))
+                  if 0 <= hh <= 23 and 0 <= mm <= 59:
+                      return hh * 60 + mm
               except Exception:
-                  return 0.0
+                  pass
+              return None
+
+          def hhmm_diff_min(a, b):
+              ma, mb = hhmm_to_min(a), hhmm_to_min(b)
+              if ma is None or mb is None:
+                  return 0
+              return abs(mb - ma)
+
+          def pickup_window_valid(pickup_date, pf, pt, now_ms):
+              if not pickup_date or len(pickup_date) < 10:
+                  return False
+              d_iso = pickup_date[:10]
+              if not pt or len(pt) < 5:
+                  return True
+              try:
+                  y, m, d = map(int, d_iso.split("-"))
+                  th, tm = map(int, pt[:5].split(":"))
+                  end_d = datetime.date(y, m, d)
+                  if pf and len(pf) >= 5 and pt[:5] < pf[:5]:
+                      end_d = end_d + datetime.timedelta(days=1)
+                  end_dt = datetime.datetime(end_d.year, end_d.month, end_d.day, th, tm, tzinfo=TZ_IL)
+                  return (end_dt.timestamp() * 1000.0 - now_ms) >= 10 * 60 * 1000
+              except Exception:
+                  return True
+
+          def diff_telemetry_snapshot(prev_snap, raw_list, now_ms):
+              # v1.3.2 Chaos-Hardened Multi-Wave & Ghost-Proof Live Fast-Open Diff Engine (cal_snap_v2)
+              # Per (storeKey|pickupDate): i, pids, sp, a, s, w2, h, o, cl, pf, pt, pfs
+              today_il = il_date_str(now_ms)
+              yesterday_il = date_add_days(today_il, -1)
+              prev_ts = int(prev_snap.get("ts") or 0)
+              prev_date = str(prev_snap.get("date") or "")
+              prev_slots = prev_snap.get("slots") or {}
+
+              # 45m gap threshold accommodates 30m Stealth off-peak + 55s jitter + GHA cron drift
+              gap_min = (now_ms - prev_ts) / 60000.0 if prev_ts > 0 else 9999.0
+              is_baseline = (prev_ts == 0) or (gap_min > 45.0)
+              is_overnight_chain = is_baseline and (prev_date == yesterday_il) and (gap_min <= 11.0 * 60.0)
+              mid_ms = now_ms if is_baseline else (prev_ts + now_ms) // 2
+              mid_min = il_min_of_day(mid_ms)
+
+              curr_slots_raw = {}
+              max_pdate = date_add_days(today_il, 14)
+              for r in raw_list:
+                  if not isinstance(r, dict):
+                      continue
+                  skey = make_store_key(r)
+                  pdate_obj = parse_iso_date(r.get("PickupDate"))
+                  if not pdate_obj:
+                      continue
+                  pdate = pdate_obj.isoformat()
+                  if pdate < today_il or (max_pdate and pdate > max_pdate):
+                      continue
+                  pid = max(0, safe_int(r.get("ProductId"), 0))
+                  raw_items = max(0, safe_int(r.get("ItemsLeft"), 0))
+                  pf = str(r.get("PickupTimeFrom") or "")[:5]
+                  pt = str(r.get("PickupTimeTo") or "")[:5]
+                  tmrw = bool(r.get("TommorowBox"))
+                  win_ok = pickup_window_valid(pdate, pf, pt, now_ms)
+                  eff_items = raw_items if (raw_items > 0 and win_ok) else 0
+
+                  slot_key = f"{skey}|{pdate}"
+                  cur = curr_slots_raw.get(slot_key)
+                  if not cur:
+                      curr_slots_raw[slot_key] = {
+                          "skey": skey,
+                          "pdate": pdate,
+                          "items": eff_items,
+                          "rawItems": raw_items,
+                          "pids": [pid] if (pid > 0 and eff_items > 0) else [],
+                          "allPids": [pid] if pid > 0 else [],
+                          "anyPid": pid > 0,
+                          "tmrw": tmrw,
+                          "activePfs": [pf] if (eff_items > 0 and pf) else [],
+                          "allPfs": [pf] if pf else [],
+                          "pfPtPairs": [(pf, pt)] if pf else [],
+                      }
+                  else:
+                      cur["items"] += eff_items
+                      cur["rawItems"] += raw_items
+                      if pid > 0:
+                          cur["anyPid"] = True
+                          if pid not in cur["allPids"]:
+                              cur["allPids"].append(pid)
+                          if eff_items > 0 and pid not in cur["pids"]:
+                              cur["pids"].append(pid)
+                      if tmrw:
+                          cur["tmrw"] = True
+                      if pf:
+                          if pf not in cur["allPfs"]:
+                              cur["allPfs"].append(pf)
+                          if eff_items > 0 and pf not in cur["activePfs"]:
+                              cur["activePfs"].append(pf)
+                          if (pf, pt) not in cur["pfPtPairs"]:
+                              cur["pfPtPairs"].append((pf, pt))
+
+              events = []
+              next_slots = {}
+              all_keys = set(curr_slots_raw.keys()) | {k for k in prev_slots.keys() if k.split("|")[-1] >= today_il}
+
+              for slot_key in all_keys:
+                  c = curr_slots_raw.get(slot_key)
+                  p = prev_slots.get(slot_key)
+                  skey, pdate = slot_key.split("|", 1)
+
+                  c_items = c["items"] if c else 0
+                  c_raw_items = c["rawItems"] if c else 0
+                  c_pids = sorted(c["pids"]) if c else []
+                  c_all_pids = c["allPids"] if c else []
+                  c_any_pid = c["anyPid"] if c else False
+                  c_active_pfs = sorted(c["activePfs"]) if c else []
+                  c_all_pfs = sorted(c["allPfs"]) if c else []
+                  # Deterministic earliest (pf, pt) avoids array-order jitter false positives!
+                  if c and c["pfPtPairs"]:
+                      best_pair = sorted(c["pfPtPairs"], key=lambda x: x[0])[0]
+                      c_pf, c_pt = best_pair[0], best_pair[1]
+                  else:
+                      c_pf = p.get("pf", "") if p else ""
+                      c_pt = p.get("pt", "") if p else ""
+                  is_adv = (pdate > today_il)
+
+                  p_items = int(p.get("i", 0)) if p else 0
+                  p_seen_pids = list(p.get("sp") or p.get("pids") or []) if p else []
+                  p_seen_pfs = list(p.get("pfs") or ([p.get("pf1")] if p.get("pf1") else ([p.get("pf")] if p.get("pf") else []))) if p else []
+                  p_adv_seen = bool(p.get("a", False)) if p else False
+                  p_same_seen = bool(p.get("s", False)) if p else False
+                  p_w2_seen = bool(p.get("w2", False)) if p else False
+                  p_had_pid = bool(p.get("h", False)) if p else False
+                  p_open_at = int(p.get("o", 0)) if p else 0
+                  p_closed_at = int(p.get("cl", 0)) if p else 0
+
+                  adv_seen = p_adv_seen
+                  same_seen = p_same_seen
+                  w2_seen = p_w2_seen
+                  open_at = p_open_at
+                  closed_at = p_closed_at
+
+                  if is_baseline:
+                      if is_overnight_chain:
+                          if c_items > 0:
+                              if not p_adv_seen:
+                                  if is_adv:
+                                      adv_seen = True
+                                  else:
+                                      same_seen = True
+                                  open_at = now_ms
+                                  events.append([skey, pdate, mid_min, "on", c_items, 0, c_pf, c_pt])
+                          elif c_raw_items == 0 and c_any_pid and not p_had_pid and not p_adv_seen and pdate == today_il:
+                              same_seen = True
+                              open_at = 0
+                              closed_at = now_ms
+                              events.append([skey, pdate, mid_min, "fo_night", 0, 0, c_pf, c_pt])
+                          else:
+                              open_at = 0
+                      else:
+                          if c_items > 0:
+                              if is_adv:
+                                  adv_seen = True
+                              else:
+                                  same_seen = True
+                              open_at = now_ms
+                          else:
+                              open_at = 0
+                  else:
+                      unseen_pid_open = any(pid not in p_seen_pids for pid in c_pids)
+                      unseen_any_pid = any(pid not in p_seen_pids for pid in c_all_pids)
+                      # True pickup-window shift: an ACTIVE pf appears that is >=60m away from ALL previously seen pfs!
+                      pw_shifted = bool(
+                          p_seen_pfs
+                          and c_active_pfs
+                          and any(all(hhmm_diff_min(old_pf, new_pf) >= 60 for old_pf in p_seen_pfs) for new_pf in c_active_pfs)
+                      )
+
+                      if p_items == 0 and c_items > 0:
+                          if is_adv:
+                              if not p_adv_seen:
+                                  adv_seen = True
+                                  open_at = mid_ms
+                                  events.append([skey, pdate, mid_min, "ao", c_items, 0, c_pf, c_pt])
+                          else:
+                              if not p_adv_seen and not p_same_seen:
+                                  same_seen = True
+                                  open_at = mid_ms
+                                  events.append([skey, pdate, mid_min, "so", c_items, 0, c_pf, c_pt])
+                              elif p_adv_seen and not p_same_seen:
+                                  if c_items >= 2 or unseen_pid_open or pw_shifted:
+                                      same_seen = True
+                                      open_at = mid_ms
+                                      events.append([skey, pdate, mid_min, "sr", c_items, 0, c_pf, c_pt])
+                                  else:
+                                      open_at = mid_ms
+                                      events.append([skey, pdate, mid_min, "w1", 1, 0, c_pf, c_pt])
+                              elif p_same_seen:
+                                  gap_since_close_min = ((mid_ms - p_closed_at) / 60000.0) if p_closed_at > 0 else 0.0
+                                  is_true_w2 = unseen_pid_open or pw_shifted or (c_items >= 2 and gap_since_close_min >= 90.0)
+                                  if not p_w2_seen and is_true_w2:
+                                      w2_seen = True
+                                      open_at = mid_ms
+                                      events.append([skey, pdate, mid_min, "w2", c_items, 0, c_pf, c_pt])
+                                  else:
+                                      open_at = mid_ms
+                                      events.append([skey, pdate, mid_min, "w1", c_items, 0, c_pf, c_pt])
+                      elif p_items > 0 and c_items > 0:
+                          if not is_adv:
+                              if p_adv_seen and not p_same_seen:
+                                  if (c_items - p_items >= 2) or unseen_pid_open or pw_shifted:
+                                      same_seen = True
+                                      open_at = mid_ms
+                                      events.append([skey, pdate, mid_min, "st", c_items, 0, c_pf, c_pt])
+                              elif p_same_seen and not p_w2_seen:
+                                  if unseen_pid_open or pw_shifted:
+                                      w2_seen = True
+                                      open_at = mid_ms
+                                      events.append([skey, pdate, mid_min, "w2", c_items, 0, c_pf, c_pt])
+                      elif p_items > 0 and c_items == 0:
+                          dur = 0
+                          if p_open_at > 0:
+                              d_calc = int(round((mid_ms - p_open_at) / 60000.0))
+                              if 0 <= d_calc <= 720:
+                                  dur = max(1, d_calc)
+                          open_at = 0
+                          closed_at = mid_ms
+                          events.append([skey, pdate, mid_min, "cl", 0, dur, c_pf, c_pt])
+                      elif (
+                          p_items == 0
+                          and c_items == 0
+                          and c_raw_items == 0
+                          and c_any_pid
+                          and not p_same_seen
+                          and pdate == today_il
+                          and ((not p_had_pid and not p_adv_seen) or (p_adv_seen and unseen_any_pid))
+                      ):
+                          # Ghost-proof Live Fast-Open: raw_items==0 guarantees real sellout (not expired ghost stock)
+                          same_seen = True
+                          open_at = 0
+                          closed_at = mid_ms
+                          events.append([skey, pdate, mid_min, "fo_live", 0, 0, c_pf, c_pt])
+
+                  merged_seen_pids = list(p_seen_pids)
+                  for pid in c_all_pids:
+                      if pid > 0 and pid not in merged_seen_pids:
+                          merged_seen_pids.append(pid)
+                  if len(merged_seen_pids) > 10:
+                      merged_seen_pids = merged_seen_pids[-10:]
+
+                  merged_seen_pfs = list(p_seen_pfs)
+                  for pf_val in c_all_pfs:
+                      if pf_val and pf_val not in merged_seen_pfs:
+                          merged_seen_pfs.append(pf_val)
+                  if len(merged_seen_pfs) > 6:
+                      merged_seen_pfs = merged_seen_pfs[-6:]
+
+                  next_slots[slot_key] = {
+                      "i": c_items,
+                      "pids": c_pids,
+                      "sp": merged_seen_pids,
+                      "a": adv_seen,
+                      "s": same_seen,
+                      "w2": w2_seen,
+                      "h": c_any_pid or p_had_pid,
+                      "o": open_at,
+                      "cl": closed_at,
+                      "pf": c_pf,
+                      "pt": c_pt,
+                      "pfs": merged_seen_pfs,
+                  }
+
+              return {"v": 2, "ts": now_ms, "date": today_il, "slots": next_slots}, events, is_baseline
+
+          def weighted_quantile(pairs, q):
+              if not pairs:
+                  return None
+              sp = sorted(pairs, key=lambda x: x[0])
+              tot_w = sum(w for _, w in sp)
+              if tot_w <= 0:
+                  return int(round(sp[len(sp) // 2][0]))
+              target = q * tot_w
+              acc = 0.0
+              for val, w in sp:
+                  acc += w
+                  if acc >= target:
+                      return int(round(val))
+              return int(round(sp[-1][0]))
+
+          def detect_bimodal_second_peak(pairs):
+              if len(pairs) < 4:
+                  return None
+              sp = sorted(pairs, key=lambda x: x[0])
+              tot_w = sum(w for _, w in sp)
+              best_gap = 0
+              best_idx = -1
+              for i in range(len(sp) - 1):
+                  gap = sp[i + 1][0] - sp[i][0]
+                  if gap > best_gap:
+                      best_gap = gap
+                      best_idx = i
+              if best_gap <= 120 or best_idx < 1 or best_idx >= len(sp) - 2:
+                  return None
+              left = sp[:best_idx + 1]
+              right = sp[best_idx + 1:]
+              if len(left) < 2 or len(right) < 2:
+                  return None
+              lw = sum(w for _, w in left)
+              rw = sum(w for _, w in right)
+              if lw / tot_w < 0.25 or rw / tot_w < 0.25:
+                  return None
+              return (
+                  [weighted_quantile(left, 0.25), weighted_quantile(left, 0.50), weighted_quantile(left, 0.75), len(left)],
+                  [weighted_quantile(right, 0.25), weighted_quantile(right, 0.50), weighted_quantile(right, 0.75), len(right)],
+              )
+
+          def aggregate_calibration_stats(day_docs, now_date_iso):
+              # v1.3.2 Chaos-Hardened Timing Oracle Aggregator -> cal_stats_v2
+              now_d = datetime.date.fromisoformat(now_date_iso)
+              valid_dow_sets = [set() for _ in range(7)]
+              valid_wd_adv = set()
+              valid_fri_adv = set()
+              valid_sat_adv = set()
+
+              store_dow = {}
+              store_buckets = {}
+              store_w2 = {}
+              store_pw_wd = {}
+              store_pw_fri = {}
+
+              def mark_dow(skey, pdate):
+                  p_dow = il_dow(pdate)
+                  store_dow.setdefault(skey, [set() for _ in range(7)])[p_dow].add(pdate)
+
+              def get_rec(skey, bucket, d_iso):
+                  b = store_buckets.setdefault(skey, {}).setdefault(bucket, {})
+                  if d_iso not in b:
+                      b[d_iso] = {"strong": [], "weak1": [], "opened": False, "fast": False, "night": False, "durs": [], "pw": ""}
+                  return b[d_iso]
+
+              def record_pw(skey, p_dow, pw):
+                  if not pw:
+                      return
+                  target = store_pw_fri if p_dow == 5 else store_pw_wd
+                  m = target.setdefault(skey, {})
+                  m[pw] = m.get(pw, 0) + 1
+
+              for doc in day_docs:
+                  d_iso = str(doc.get("date") or "")
+                  if not d_iso or len(d_iso) != 10 or d_iso in ISRAEL_HOLIDAYS:
+                      continue
+                  if not parse_iso_date(d_iso):
+                      continue
+                  polls = safe_int(doc.get("pollsOk"), 0)
+                  dow = il_dow(d_iso)
+                  if dow is None:
+                      continue
+
+                  # Hardened ~60% full-day coverage thresholds (auto-excludes WAF-truncated days from denominator!)
+                  if dow in (0, 1, 2, 3) and polls >= 28:
+                      valid_dow_sets[dow].add(d_iso)
+                      valid_wd_adv.add(d_iso)
+                  elif dow == 4:
+                      if polls >= 36:
+                          valid_dow_sets[4].add(d_iso)
+                      if polls >= 20:
+                          valid_fri_adv.add(d_iso)
+                  elif dow == 5 and polls >= 26:
+                      valid_dow_sets[5].add(d_iso)
+                  elif dow == 6 and polls >= 8:
+                      valid_dow_sets[6].add(d_iso)
+                      valid_sat_adv.add(d_iso)
+
+                  for ev in (doc.get("events") or []):
+                      if not isinstance(ev, list) or len(ev) < 6:
+                          continue
+                      skey = str(ev[0] or "").strip()
+                      pdate_obj = parse_iso_date(ev[1])
+                      if not skey or not pdate_obj:
+                          continue
+                      pdate = pdate_obj.isoformat()
+                      if pdate in ISRAEL_HOLIDAYS:
+                          continue
+                      min_il = safe_int(ev[2], -1)
+                      if min_il < 0 or min_il >= 1440:
+                          continue
+                      etype = str(ev[3] or "").strip()
+                      items = max(0, safe_int(ev[4], 0))
+                      dur = max(0, safe_int(ev[5], 0))
+                      pf = str(ev[6] or "")[:5] if len(ev) > 6 else ""
+                      pt = str(ev[7] or "")[:5] if len(ev) > 7 else ""
+                      pw = f"{pf}-{pt}" if (pf and pt) else ""
+                      p_dow = il_dow(pdate)
+                      if p_dow is None:
+                          continue
+                      record_pw(skey, p_dow, pw)
+
+                      if etype == "ao":
+                          mark_dow(skey, pdate)
+                          if dow == 4 and p_dow == 5:
+                              bucket = "a_fri"
+                          elif dow in (0, 1, 2, 3) and p_dow in (1, 2, 3, 4):
+                              bucket = "a_wd"
+                          elif dow == 6 and p_dow == 0:
+                              bucket = "a_sat"
+                          else:
+                              continue
+                          rec = get_rec(skey, bucket, d_iso)
+                          rec["opened"] = True
+                          rec["strong"].append(min_il)
+                          if pw:
+                              rec["pw"] = pw
+
+                      elif etype in ("so", "sr", "st"):
+                          mark_dow(skey, pdate)
+                          bucket = "s_fri" if p_dow == 5 else ("s_wd" if p_dow in (0, 1, 2, 3, 4) else "s_sat")
+                          rec = get_rec(skey, bucket, pdate)
+                          rec["opened"] = True
+                          rec["strong"].append(min_il)
+                          if pw:
+                              rec["pw"] = pw
+
+                      elif etype == "w2":
+                          mark_dow(skey, pdate)
+                          # Weekday Wave-2 only (never mix Friday hours into weekday Wave-2!)
+                          if p_dow in (0, 1, 2, 3, 4):
+                              store_w2.setdefault(skey, {})[pdate] = min_il
+
+                      elif etype == "w1":
+                          bucket = "s_fri" if p_dow == 5 else ("s_wd" if p_dow in (0, 1, 2, 3, 4) else "")
+                          if bucket:
+                              rec = get_rec(skey, bucket, pdate)
+                              rec["weak1"].append(min_il)
+
+                      elif etype == "fo_live":
+                          mark_dow(skey, pdate)
+                          bucket = "s_fri" if p_dow == 5 else ("s_wd" if p_dow in (0, 1, 2, 3, 4) else "s_sat")
+                          rec = get_rec(skey, bucket, pdate)
+                          rec["opened"] = True
+                          rec["fast"] = True
+                          rec["strong"].append(min_il)
+                          if pw:
+                              rec["pw"] = pw
+
+                      elif etype in ("fo_night", "fo"):
+                          mark_dow(skey, pdate)
+                          bucket = "s_fri" if p_dow == 5 else ("s_wd" if p_dow in (0, 1, 2, 3, 4) else "s_sat")
+                          rec = get_rec(skey, bucket, pdate)
+                          rec["opened"] = True
+                          rec["fast"] = True
+                          if pw:
+                              rec["pw"] = pw
+
+                      elif etype == "on":
+                          mark_dow(skey, pdate)
+                          bucket = "s_fri" if p_dow == 5 else ("s_wd" if p_dow in (0, 1, 2, 3, 4) else "s_sat")
+                          rec = get_rec(skey, bucket, pdate)
+                          rec["opened"] = True
+                          rec["night"] = True
+                          if pw:
+                              rec["pw"] = pw
+
+                      elif etype == "cl" and dur > 0:
+                          # Attribute advance-evening sellouts (pdate > d_iso) to advance buckets, NOT same-day!
+                          if pdate > d_iso:
+                              if dow == 4 and p_dow == 5:
+                                  bucket = "a_fri"
+                              elif dow in (0, 1, 2, 3) and p_dow in (1, 2, 3, 4):
+                                  bucket = "a_wd"
+                              elif dow == 6 and p_dow == 0:
+                                  bucket = "a_sat"
+                              else:
+                                  continue
+                              rec = get_rec(skey, bucket, d_iso)
+                          else:
+                              bucket = "s_fri" if p_dow == 5 else ("s_wd" if p_dow in (0, 1, 2, 3, 4) else "s_sat")
+                              rec = get_rec(skey, bucket, pdate)
+                          rec["durs"].append(dur)
+                          if dur <= 20:
+                              rec["fast"] = True
+
+              def day_weight(d_iso):
+                  d_obj = parse_iso_date(d_iso)
+                  if not d_obj:
+                      return 1.0
+                  age = max(0, (now_d - d_obj).days)
+                  return math.pow(2.0, -age / 45.0)
+
+              def summarize_timing(b_map, skey=None, allow_promote_dow=False):
+                  if not b_map:
+                      return None
+                  strong_pts, weak_pts, durs_pts = [], [], []
+                  opened_dates = set()
+                  fast_days = 0
+                  night_days = 0
+
+                  for d_iso, rec in b_map.items():
+                      w = day_weight(d_iso)
+                      if rec["strong"]:
+                          strong_pts.append((rec["strong"][0], w))
+                      elif rec["weak1"]:
+                          # Only include weak1 from days WITHOUT a strong open (prevents double-counting cancellations)
+                          weak_pts.append((rec["weak1"][0], w))
+                      if rec["opened"]:
+                          opened_dates.add(d_iso)
+                          if rec["fast"]:
+                              fast_days += 1
+                          if rec["night"]:
+                              night_days += 1
+                      for dv in rec["durs"]:
+                          durs_pts.append((dv, w))
+
+                  used_pts = list(strong_pts)
+                  if weak_pts:
+                      if strong_pts:
+                          s_med = weighted_quantile(strong_pts, 0.50)
+                          for val, w in weak_pts:
+                              if abs(val - s_med) <= 45:
+                                  used_pts.append((val, w))
+                      elif len(weak_pts) >= 3:
+                          iqr = weighted_quantile(weak_pts, 0.75) - weighted_quantile(weak_pts, 0.25)
+                          if iqr <= 45:
+                              used_pts.extend(weak_pts)
+                              for d_iso, rec in b_map.items():
+                                  if rec["weak1"] and not rec["strong"] and d_iso not in opened_dates:
+                                      opened_dates.add(d_iso)
+                                      if allow_promote_dow and skey:
+                                          mark_dow(skey, d_iso)
+
+                  n_time = len(used_pts)
+                  n_open = len(opened_dates)
+                  if n_time == 0 and n_open == 0:
+                      return None
+
+                  so_med = weighted_quantile(durs_pts, 0.50) if durs_pts else 0
+                  is_fast = bool(
+                      (so_med and so_med <= 20)
+                      or (n_open > 0 and (fast_days / n_open) >= 0.40)
+                  )
+                  is_night = bool(night_days >= 2 or (n_open > 0 and (night_days / n_open) >= 0.40))
+
+                  bimodal = detect_bimodal_second_peak(used_pts) if n_time >= 4 else None
+                  p25 = weighted_quantile(used_pts, 0.25) if n_time > 0 else -1
+                  p50 = weighted_quantile(used_pts, 0.50) if n_time > 0 else -1
+                  p75 = weighted_quantile(used_pts, 0.75) if n_time > 0 else -1
+
+                  return {
+                      "p25": p25,
+                      "p50": p50,
+                      "p75": p75,
+                      "n": n_time if n_time > 0 else n_open,
+                      "nOpen": n_open,
+                      "so": so_med or 0,
+                      "fast": is_fast,
+                      "night": is_night,
+                      "bimodal": bimodal,
+                  }
+
+              all_skeys = set(store_buckets.keys()) | set(store_dow.keys()) | set(store_w2.keys())
+              stores_out = {}
+              fri_anom_count = 0
+              multi_wave_count = 0
+
+              wd_obs_total = sum(len(valid_dow_sets[i]) for i in range(5))
+              fri_obs_total = len(valid_dow_sets[5])
+
+              for skey in all_skeys:
+                  b = store_buckets.get(skey) or {}
+                  s_wd = summarize_timing(b.get("s_wd"), skey, True)
+                  s_fri = summarize_timing(b.get("s_fri"), skey, True)
+                  s_sat = summarize_timing(b.get("s_sat"), skey, True)
+                  a_wd = summarize_timing(b.get("a_wd"))
+                  a_fri = summarize_timing(b.get("a_fri"))
+                  a_sat = summarize_timing(b.get("a_sat"))
+
+                  # Align numerator to valid observed pickup dates (guarantees k <= n; never inflates from partial day 1 or day 22 advance!)
+                  dow_sets = store_dow.get(skey) or [set() for _ in range(7)]
+                  dow_counts = [
+                      len(dow_sets[i] & valid_dow_sets[i]) if len(valid_dow_sets[i]) > 0 else len(dow_sets[i])
+                      for i in range(7)
+                  ]
+                  if sum(dow_counts) == 0 and not any([s_wd, s_fri, s_sat, a_wd, a_fri, a_sat]):
+                      continue
+
+                  entry = {"dow": dow_counts}
+
+                  s_obj = {}
+                  if s_wd and s_wd["p50"] >= 0:
+                      if s_wd["bimodal"]:
+                          pk1 = s_wd["bimodal"][0]
+                          s_obj["wd"] = [pk1[0], pk1[1], pk1[2], pk1[3], s_wd["so"]]
+                      else:
+                          s_obj["wd"] = [s_wd["p25"], s_wd["p50"], s_wd["p75"], s_wd["n"], s_wd["so"]]
+                  if s_fri and s_fri["p50"] >= 0:
+                      s_obj["fri"] = [s_fri["p25"], s_fri["p50"], s_fri["p75"], s_fri["n"], s_fri["so"]]
+                  if s_sat and s_sat["p50"] >= 0:
+                      s_obj["sat"] = [s_sat["p25"], s_sat["p50"], s_sat["p75"], s_sat["n"], s_sat["so"]]
+                  if s_obj:
+                      entry["s"] = s_obj
+
+                  a_obj = {}
+                  if a_wd and a_wd["p50"] >= 0:
+                      a_obj["wd"] = [a_wd["p25"], a_wd["p50"], a_wd["p75"], a_wd["n"]]
+                  if a_fri and a_fri["p50"] >= 0:
+                      a_obj["fri"] = [a_fri["p25"], a_fri["p50"], a_fri["p75"], a_fri["n"]]
+                  if a_sat and a_sat["p50"] >= 0:
+                      a_obj["sat"] = [a_sat["p25"], a_sat["p50"], a_sat["p75"], a_sat["n"]]
+                  if a_obj:
+                      entry["a"] = a_obj
+
+                  w2_map = store_w2.get(skey) or {}
+                  w2_arr = None
+                  if len(w2_map) >= 2:
+                      w2_pts = [(val, day_weight(d_iso)) for d_iso, val in w2_map.items()]
+                      w2_arr = [
+                          weighted_quantile(w2_pts, 0.25),
+                          weighted_quantile(w2_pts, 0.50),
+                          weighted_quantile(w2_pts, 0.75),
+                          len(w2_pts),
+                      ]
+                  elif s_wd and s_wd["bimodal"]:
+                      w2_arr = s_wd["bimodal"][1]
+                  if w2_arr:
+                      entry["w2"] = w2_arr
+
+                  pw_wd_map = store_pw_wd.get(skey)
+                  pw_fri_map = store_pw_fri.get(skey)
+                  pw_wd = max(pw_wd_map.items(), key=lambda x: x[1])[0] if pw_wd_map else ""
+                  pw_fri = max(pw_fri_map.items(), key=lambda x: x[1])[0] if pw_fri_map else ""
+                  if pw_wd or pw_fri:
+                      entry["pw"] = [pw_wd, pw_fri] if pw_fri else [pw_wd]
+
+                  fl = 0
+                  if any(x and x["fast"] for x in (s_wd, s_fri, s_sat, a_wd, a_fri)):
+                      fl |= FL_FAST
+
+                  dual_fri = bool(a_fri and s_fri and a_fri["n"] >= 2 and s_fri["n"] >= 2 and a_fri["p50"] >= 0 and s_fri["p50"] >= 0)
+                  if dual_fri:
+                      fl |= FL_DUAL_FRI
+
+                  fri_anom = dual_fri
+                  if not fri_anom and s_fri and s_wd and s_fri["p50"] >= 0 and s_wd["p50"] >= 0 and s_fri["n"] >= 2 and s_wd["n"] >= 2:
+                      if abs(s_fri["p50"] - s_wd["p50"]) >= 45:
+                          fri_anom = True
+                  if not fri_anom and fri_obs_total >= 2 and wd_obs_total >= 4:
+                      fri_rate = dow_counts[5] / max(fri_obs_total, 1)
+                      wd_rate = sum(dow_counts[:5]) / max(wd_obs_total, 1)
+                      if abs(fri_rate - wd_rate) >= 0.30:
+                          fri_anom = True
+                  if not fri_anom and a_fri and a_fri["n"] >= 2 and (not a_wd or a_wd["n"] < 2):
+                      fri_anom = True
+                  if fri_anom:
+                      fl |= FL_FRI_ANOM
+                      fri_anom_count += 1
+
+                  if w2_arr:
+                      fl |= FL_MULTI_WAVE
+                      multi_wave_count += 1
+
+                  adv_n_tot = (a_wd["n"] if a_wd else 0) + (a_fri["n"] if a_fri else 0)
+                  same_n_tot = (s_wd["n"] if s_wd else 0) + (s_fri["n"] if s_fri else 0)
+                  if adv_n_tot >= 2 and adv_n_tot >= same_n_tot:
+                      fl |= FL_ADV_DOMINANT
+
+                  if any(x and x["night"] for x in (s_wd, s_fri)):
+                      fl |= FL_NIGHT_OPEN
+
+                  if fl:
+                      entry["fl"] = fl
+
+                  stores_out[skey] = entry
+
+              return {
+                  "v": 2,
+                  "days": {
+                      "dow": [len(valid_dow_sets[i]) for i in range(7)],
+                      "wd": wd_obs_total,
+                      "wdAdv": len(valid_wd_adv),
+                      "fri": fri_obs_total,
+                      "friAdv": len(valid_fri_adv),
+                      "sat": len(valid_dow_sets[6]),
+                  },
+                  "storeCount": len(stores_out),
+                  "fridayAnomalyCount": fri_anom_count,
+                  "multiWaveCount": multi_wave_count,
+                  "stores": stores_out,
+              }
 
           radar_headers = {
               "Authorization": f"Bearer {POLLER_SECRET}",
               "Content-Type": "application/json",
-              "User-Agent": "spareeat-poller/1.1.2",
+              "User-Agent": "spareeat-poller/1.3.2",
           }
 
           status, cfg = http_json(f"{RADAR_URL}/poller/targets", "GET", radar_headers, timeout=12)
@@ -91,36 +871,74 @@ jobs:
           ua = cfg.get("userAgent") or DEFAULT_UA
           coords = cfg.get("coords") or {"lat": 32.8748, "lng": 35.0939}
           targets = cfg.get("targets") or []
+          cal_cfg = cfg.get("calibration") or {}
+          global_backoff = bool(cfg.get("globalBackoffActive"))
+
+          # Respect global WAF/Auth backoff on standalone telemetry dispatches
+          if RUN_MODE == "telemetry" and global_backoff:
+              print("mode=telemetry global_backoff=true skipped=true")
+              sys.exit(0)
 
           need_poll = RUN_MODE in ("poll", "both") and len(targets) > 0
           need_catalog = RUN_MODE in ("catalog", "both")
+          is_piggyback_telemetry = (RUN_MODE != "telemetry")
+          need_telemetry = (RUN_MODE == "telemetry") or (bool(cal_cfg.get("shouldRecord")) and RUN_MODE in ("poll", "both", "catalog"))
+          need_recompute = (RUN_MODE == "recompute") or bool(cal_cfg.get("shouldRecompute"))
+          need_spareeat = need_poll or need_catalog or need_telemetry
 
-          if not need_poll and not need_catalog:
+          def run_recompute(day_keys):
+              if not day_keys:
+                  print("mode=recompute day_keys=0 skipped=true")
+                  return True
+              def fetch_one_day(d_iso):
+                  ds, d_obj = http_json(f"{RADAR_URL}/poller/cal/day/{d_iso}", "GET", radar_headers, timeout=12)
+                  if ds != 200 or not isinstance(d_obj, dict):
+                      return ("err", d_iso)
+                  if d_obj.get("empty"):
+                      return ("empty", None)
+                  return ("ok", d_obj)
+              with ThreadPoolExecutor(max_workers=6) as pool:
+                  fetched = list(pool.map(fetch_one_day, day_keys))
+              failed = [val for kind, val in fetched if kind == "err"]
+              if failed:
+                  print(f"ERROR: mode=recompute aborted_partial_fetch failed={len(failed)}/{len(day_keys)} sample={failed[:3]}")
+                  return False
+              docs = [val for kind, val in fetched if kind == "ok" and val]
+              now_il = il_date_str(int(time.time() * 1000))
+              summary = aggregate_calibration_stats(docs, now_il)
+              ps, presp = http_json(f"{RADAR_URL}/poller/cal/stats", "POST", radar_headers, summary, timeout=25)
+              print(f"mode=recompute v=2 days={len(docs)} stores={summary['storeCount']} fri_anom={summary['fridayAnomalyCount']} multi_wave={summary['multiWaveCount']} upload={ps}")
+              return ps == 200 and bool(presp.get("ok"))
+
+          if not need_spareeat and not need_recompute:
               print(f"mode={RUN_MODE} targets=0 skipped=true")
               sys.exit(0)
 
+          if not need_spareeat and need_recompute:
+              ok_rc = run_recompute(cal_cfg.get("dayKeys") or [])
+              sys.exit(0 if ok_rc else 1)
+
           def report_error(err_msg):
               if need_poll:
-                  http_json(
-                      f"{RADAR_URL}/poller/ingest",
-                      "POST",
-                      radar_headers,
-                      {"runId": RUN_ID, "pollError": err_msg, "results": []},
-                      timeout=12,
-                  )
+                  http_json(f"{RADAR_URL}/poller/ingest", "POST", radar_headers, {"runId": RUN_ID, "pollError": err_msg, "results": []}, timeout=12)
               if need_catalog:
-                  http_json(
-                      f"{RADAR_URL}/poller/catalog",
-                      "POST",
-                      radar_headers,
-                      {"runId": RUN_ID, "catalogError": err_msg, "items": []},
-                      timeout=12,
-                  )
+                  http_json(f"{RADAR_URL}/poller/catalog", "POST", radar_headers, {"runId": RUN_ID, "catalogError": err_msg, "items": []}, timeout=12)
+              if need_telemetry:
+                  http_json(f"{RADAR_URL}/poller/cal/ingest", "POST", radar_headers, {"runId": RUN_ID, "calError": err_msg}, timeout=12)
 
           if not SPAREEAT_TOKEN:
               print("ERROR: Missing SPAREEAT_TOKEN")
               report_error("missing_spareeat_token")
               sys.exit(1)
+
+          # Dual-Tier Human Jitter (breaks fixed cron periodicity without hurting armed alerts)
+          if RUN_MODE == "telemetry" and not need_poll:
+              jitter_sec = random.uniform(15.0, 35.0) if need_recompute else random.uniform(15.0, 55.0)
+              time.sleep(jitter_sec)
+          elif need_poll:
+              time.sleep(random.uniform(3.0, 10.0))
+          elif need_catalog:
+              time.sleep(random.uniform(2.0, 8.0))
 
           se_headers = {
               "Content-Type": "application/json",
@@ -128,7 +946,6 @@ jobs:
               "Accept-Language": "he-IL;q=1.0",
               "User-Agent": ua,
           }
-
           se_status, se_data = http_json(
               "https://api.spareeat.com/api/Search/GetSearchResults",
               "POST",
@@ -137,6 +954,8 @@ jobs:
               timeout=25,
           )
           raw_list = se_data.get("Results") if (se_status == 200 and isinstance(se_data, dict)) else None
+          if isinstance(raw_list, list):
+              raw_list = [r for r in raw_list if isinstance(r, dict)]
           if not isinstance(raw_list, list) or len(raw_list) == 0:
               detail = "empty_results"
               if isinstance(se_data, dict):
@@ -146,6 +965,7 @@ jobs:
               report_error(err_msg)
               sys.exit(1)
 
+          now_ms = int(time.time() * 1000)
           by_key = {}
           by_pid = {}
           for r in raw_list:
@@ -184,23 +1004,10 @@ jobs:
                           "TommorowBox": r.get("TommorowBox"),
                           "NextPickupHour": r.get("NextPickupHour"),
                           "TotalRate": trunc_rate(r.get("TotalRate")),
-                          "NumOfRates": int(r.get("NumOfRates") or 0),
+                          "NumOfRates": max(0, safe_int(r.get("NumOfRates"), 0)),
                       })
-                  poll_results.append({
-                      "storeKey": skey,
-                      "storeId": sid,
-                      "ok": True,
-                      "found": len(slim_boxes) > 0,
-                      "boxes": slim_boxes,
-                  })
-
-              ing_status, ing_resp = http_json(
-                  f"{RADAR_URL}/poller/ingest",
-                  "POST",
-                  radar_headers,
-                  {"runId": RUN_ID, "results": poll_results},
-                  timeout=15,
-              )
+                  poll_results.append({"storeKey": skey, "storeId": sid, "ok": True, "found": len(slim_boxes) > 0, "boxes": slim_boxes})
+              ing_status, ing_resp = http_json(f"{RADAR_URL}/poller/ingest", "POST", radar_headers, {"runId": RUN_ID, "results": poll_results}, timeout=15)
               trig_n = ing_resp.get("triggeredCount", 0) if isinstance(ing_resp, dict) else 0
               sleep_n = ing_resp.get("sleepingCount", 0) if isinstance(ing_resp, dict) else 0
               print(f"mode=poll targets={len(targets)} found={found_n} ingest={ing_status} triggered={trig_n} sleeping={sleep_n}")
@@ -211,65 +1018,60 @@ jobs:
               merged = {}
               for r in raw_list:
                   skey = make_store_key(r)
-                  pid = int(r.get("ProductId") or 0)
+                  pid = max(0, safe_int(r.get("ProductId"), 0))
                   he_name = str(r.get("HebrewRestaurantName") or r.get("RestaurantName") or "").strip()
                   en_name = str(r.get("RestaurantName") or "").strip()
                   if not he_name:
                       continue
                   stype = str(r.get("Type") or "").strip()
-                  price = round(float(r.get("Price") or 0), 1)
-                  dist = round(float(r.get("Distance") or 0), 1)
+                  price = round(max(0.0, safe_float(r.get("Price"), 0.0)), 1)
+                  dist = round(max(0.0, safe_float(r.get("Distance"), 0.0)), 1)
                   rate = trunc_rate(r.get("TotalRate"))
-                  rc = int(r.get("NumOfRates") or 0)
+                  rc = max(0, safe_int(r.get("NumOfRates"), 0))
                   logo_rel = norm_logo(r.get("Logo"))
                   nh = str(r.get("NextPickupHour") or "").strip()[:19]
-
                   cur = merged.get(skey)
                   if not cur:
                       merged[skey] = {
-                          "k": skey,
-                          "id": pid,
-                          "n": he_name,
-                          "en": en_name,
-                          "t": stype,
-                          "lat": round(float(r.get("Latitude") or 0), 4),
-                          "lng": round(float(r.get("Longitude") or 0), 4),
-                          "p": price,
-                          "d": dist,
-                          "r": rate,
-                          "rc": rc,
-                          "lg": logo_rel,
-                          "nh": nh,
+                          "k": skey, "id": pid, "n": he_name, "en": en_name, "t": stype,
+                          "lat": round(safe_float(r.get("Latitude"), 0.0), 4),
+                          "lng": round(safe_float(r.get("Longitude"), 0.0), 4),
+                          "p": price, "d": dist, "r": rate, "rc": rc, "lg": logo_rel, "nh": nh,
                       }
                   else:
-                      if not cur["id"] and pid:
-                          cur["id"] = pid
-                      if not cur["t"] and stype:
-                          cur["t"] = stype
-                      if not cur["lg"] and logo_rel:
-                          cur["lg"] = logo_rel
-                      if price > 0 and (cur["p"] == 0 or price < cur["p"]):
-                          cur["p"] = price
-                      if rate > cur["r"]:
-                          cur["r"] = rate
-                      if rc > cur["rc"]:
-                          cur["rc"] = rc
-                      if nh and (not cur["nh"] or nh < cur["nh"]):
-                          cur["nh"] = nh
-
+                      if not cur["id"] and pid: cur["id"] = pid
+                      if not cur["t"] and stype: cur["t"] = stype
+                      if not cur["lg"] and logo_rel: cur["lg"] = logo_rel
+                      if price > 0 and (cur["p"] == 0 or price < cur["p"]): cur["p"] = price
+                      if rate > cur["r"]: cur["r"] = rate
+                      if rc > cur["rc"]: cur["rc"] = rc
+                      if nh and (not cur["nh"] or nh < cur["nh"]): cur["nh"] = nh
               slim = list(merged.values())
-              with_rate = sum(1 for x in slim if x["r"] > 0)
-              closed_n = sum(1 for x in slim if x["id"] == 0)
-
-              up_status, up_resp = http_json(
-                  f"{RADAR_URL}/poller/catalog",
-                  "POST",
-                  radar_headers,
-                  {"count": len(slim), "items": slim},
-                  timeout=20,
-              )
-              total_reported = se_data.get("TotalResults") if isinstance(se_data, dict) else None
-              print(f"mode=catalog reported={total_reported} raw={len(raw_list)} unique={len(slim)} with_rate={with_rate} closed={closed_n} upload={up_status} ok={up_resp.get('ok') if isinstance(up_resp, dict) else False}")
+              up_status, up_resp = http_json(f"{RADAR_URL}/poller/catalog", "POST", radar_headers, {"count": len(slim), "items": slim}, timeout=20)
+              print(f"mode=catalog unique={len(slim)} upload={up_status} ok={up_resp.get('ok') if isinstance(up_resp, dict) else False}")
               if up_status != 200 or not isinstance(up_resp, dict) or not up_resp.get("ok"):
                   sys.exit(1)
+
+          day_keys = list(cal_cfg.get("dayKeys") or [])
+          if need_telemetry:
+              ss, prev_snap = http_json(f"{RADAR_URL}/poller/cal/snap", "GET", radar_headers, timeout=15)
+              if ss != 200 or not isinstance(prev_snap, dict):
+                  print(f"mode=telemetry snapshot_read_failed={ss} -> skipped, stored snapshot kept")
+                  need_telemetry = False
+          if need_telemetry:
+              next_snap, evs, is_base = diff_telemetry_snapshot(prev_snap, raw_list, now_ms)
+              today_il = il_date_str(now_ms)
+              cs, cresp = http_json(
+                  f"{RADAR_URL}/poller/cal/ingest",
+                  "POST",
+                  radar_headers,
+                  {"dateIso": today_il, "snap": next_snap, "events": evs, "piggyback": is_piggyback_telemetry},
+                  timeout=20,
+              )
+              print(f"mode=telemetry v=2 piggyback={is_piggyback_telemetry} date={today_il} baseline={is_base} slots={len(next_snap['slots'])} events={len(evs)} ingest={cs}")
+              if cs == 200 and today_il not in day_keys:
+                  day_keys.append(today_il)
+
+          if need_recompute:
+              run_recompute(day_keys)
           EOF
